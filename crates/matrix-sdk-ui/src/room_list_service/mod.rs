@@ -78,6 +78,7 @@ use tracing::{debug, error, warn};
 /// The default `required_state` constant value for sliding sync lists and
 /// sliding sync room subscriptions.
 const DEFAULT_REQUIRED_STATE: &[(StateEventType, &str)] = &[
+    (StateEventType::BeeperRoomFeatures, "*"), // SC
     (StateEventType::Bridge, "*"), // SC
     (StateEventType::SpaceCatchAll, ""), // SC
     (StateEventType::RoomImagePack, "*"), // SC
