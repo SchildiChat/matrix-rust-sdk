@@ -65,6 +65,8 @@ use super::{
 use crate::event_cache::redecryptor;
 use crate::{event_cache::caches::room::LinkedChunkUpdateSender, room::WeakRoom};
 
+use super::super::read_receipts::sc_backfill_incomplete_unread_count; // SC
+
 pub struct RoomEventCacheState {
     /// Whether thread support has been enabled for the event cache.
     pub enabled_thread_support: bool,
@@ -735,7 +737,8 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             &self.state.room_linked_chunk,
             &event_filter,
             &mut read_receipts,
-            self.state.back_pagination_queue.as_ref(),
+            //self.state.back_pagination_queue.as_ref(),
+            None, // SC: enqueue after saving room info
         )
         .await;
 
@@ -754,6 +757,12 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
                 error!(room_id = ?room.room_id(), ?error, "Failed to save the changes");
             }
         }
+
+        sc_backfill_incomplete_unread_count(
+            self.state.back_pagination_queue.as_ref(),
+            &room,
+            &self.state.weak_room,
+        );
 
         Ok(())
     }

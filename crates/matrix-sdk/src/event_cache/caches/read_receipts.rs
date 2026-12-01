@@ -181,6 +181,7 @@ fn stop_on_event_ids(
 }
 
 // SC start
+use crate::{Room, room::WeakRoom};
 use matrix_sdk_common::linked_chunk::Position;
 use matrix_sdk_common::serde_helpers::extract_broadcast_outside_thread;
 use ruma::events::TimelineEventType;
@@ -764,6 +765,35 @@ fn sc_allow_notification(event: &Raw<AnySyncTimelineEvent>) -> bool {
         | TimelineEventType::RoomEncrypted
         | TimelineEventType::RoomTombstone => true,
         _ => false,
+    }
+}
+
+pub(super) fn sc_backfill_incomplete_unread_count(
+    queue: Option<&BackPaginationQueue>,
+    room: &Room,
+    weak_room: &WeakRoom,
+) {
+    let Some(queue) = queue else { return };
+    if !room.has_incomplete_unread_count() {
+        return;
+    }
+    let weak_room = weak_room.clone();
+    let request = BackPaginationRequest {
+        room_id: room.room_id().to_owned(),
+        priority: Priority::Normal,
+        stop: Box::new(move |_| {
+            if weak_room.get().is_some_and(|room| room.has_incomplete_unread_count()) {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        }),
+        batch_size: BATCH_SIZE,
+        max_batches: Some(READ_RECEIPT_MAX_BATCHES),
+    };
+    match queue.enqueue(request) {
+        Ok(handle) => handle.detach(),
+        Err(error) => warn!(room_id = %room.room_id(), %error, "couldn't enqueue a read-receipt backfill request"),
     }
 }
 // SC end
