@@ -30,7 +30,7 @@ use matrix_sdk_base::deserialized_responses::TimelineEvent;
 use matrix_sdk_base::recent_emojis::RecentEmojisContent;
 use matrix_sdk_test::{
     InvitedRoomBuilder, JoinedRoomBuilder, KnockedRoomBuilder, LeftRoomBuilder,
-    SyncResponseBuilder, TestDevice, User, event_factory::EventFactory, test_json,
+    SyncResponseBuilder, TestAuthToken, TestDevice, User, event_factory::EventFactory, test_json,
 };
 use percent_encoding::{AsciiSet, CONTROLS};
 use ruma::{
@@ -1188,6 +1188,12 @@ impl MatrixMockServer {
         self.mock_endpoint(mock, ReportRoomEndpoint)
     }
 
+    /// Creates a prebuilt mock for reporting a user.
+    pub fn mock_report_user(&self) -> MockEndpoint<'_, ReportUserEndpoint> {
+        let mock = Mock::given(method("POST"));
+        self.mock_endpoint(mock, ReportUserEndpoint::default())
+    }
+
     /// Creates a prebuilt mock for the `/_matrix/client/versions` endpoint.
     pub fn mock_versions(&self) -> MockEndpoint<'_, VersionsEndpoint> {
         let mock = Mock::given(method("GET")).and(path_regex(r"^/_matrix/client/versions"));
@@ -1212,8 +1218,8 @@ impl MatrixMockServer {
     /// Creates a prebuilt mock for the endpoint used to get information about
     /// the owner of the given access token.
     ///
-    /// If no access token is provided, the access token to match is `"1234"`,
-    /// which matches the default value in the mock data.
+    /// If no access token is provided, the access token to match is
+    /// [`TestAuthToken::AccessDefault`].
     pub fn mock_who_am_i(&self) -> MockEndpoint<'_, WhoAmIEndpoint> {
         let mock = Mock::given(method("GET")).and(path("/_matrix/client/v3/account/whoami"));
         self.mock_endpoint(mock, WhoAmIEndpoint).expect_default_access_token()
@@ -1262,7 +1268,7 @@ impl MatrixMockServer {
 
     /// Creates a prebuilt mock for the MSC3814 endpoint that fetches the
     /// currently stored dehydrated device.
-    #[cfg(feature = "e2e-encryption")]
+    #[cfg(feature = "unstable-msc3814")]
     pub fn mock_get_dehydrated_device(&self) -> MockEndpoint<'_, GetDehydratedDeviceEndpoint> {
         let mock = Mock::given(method("GET"))
             .and(path_regex(r"^/_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device$"));
@@ -1271,7 +1277,7 @@ impl MatrixMockServer {
 
     /// Creates a prebuilt mock for the MSC3814 endpoint that uploads a fresh
     /// dehydrated device.
-    #[cfg(feature = "e2e-encryption")]
+    #[cfg(feature = "unstable-msc3814")]
     pub fn mock_put_dehydrated_device(&self) -> MockEndpoint<'_, PutDehydratedDeviceEndpoint> {
         let mock = Mock::given(method("PUT"))
             .and(path_regex(r"^/_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device$"));
@@ -1280,7 +1286,7 @@ impl MatrixMockServer {
 
     /// Creates a prebuilt mock for the MSC3814 endpoint that deletes the
     /// current dehydrated device.
-    #[cfg(feature = "e2e-encryption")]
+    #[cfg(feature = "unstable-msc3814")]
     pub fn mock_delete_dehydrated_device(
         &self,
     ) -> MockEndpoint<'_, DeleteDehydratedDeviceEndpoint> {
@@ -1291,7 +1297,7 @@ impl MatrixMockServer {
 
     /// Creates a prebuilt mock for the MSC3814 endpoint that fetches the queued
     /// to-device events for a dehydrated device.
-    #[cfg(feature = "e2e-encryption")]
+    #[cfg(feature = "unstable-msc3814")]
     pub fn mock_dehydrated_device_events(
         &self,
     ) -> MockEndpoint<'_, DehydratedDeviceEventsEndpoint> {
@@ -1591,6 +1597,21 @@ impl MatrixMockServer {
     pub fn mock_register(&self) -> MockEndpoint<'_, RegisterEndpoint> {
         let mock = Mock::given(method("POST")).and(path("/_matrix/client/v3/register"));
         self.mock_endpoint(mock, RegisterEndpoint)
+    }
+
+    /// Create a prebuilt mock for the endpoint used to refresh an access token,
+    /// expecting the given refresh token, if any.
+    pub fn mock_refresh<'b>(
+        &self,
+        refresh_token: Option<impl Into<&'b str>>,
+    ) -> MockEndpoint<'_, RefreshEndpoint> {
+        let mut mock = Mock::given(method("POST")).and(path("/_matrix/client/v3/refresh"));
+
+        if let Some(refresh_token) = refresh_token {
+            mock = mock.and(body_json(json!({ "refresh_token": refresh_token.into() })));
+        }
+
+        self.mock_endpoint(mock, RefreshEndpoint)
     }
 
     /// Create a prebuilt mock for the endpoint used to list the devices of a
@@ -1955,7 +1976,7 @@ impl MatrixMockServer {
     ///     .mount()
     ///     .await;
     ///
-    /// let config = client.fetch_retention_configuration().await?;
+    /// let config = client.fetch_retention_configuration().await?.unwrap();
     /// assert_eq!(config.policies.len(), 1);
     /// assert_eq!(config.limits.max_lifetime.unwrap().max(), Some(one_day * 7));
     /// # anyhow::Ok(()) });
@@ -2006,6 +2027,14 @@ impl MatrixMockServer {
             .and(path_regex("^/_matrix/client/v3/presence/.*/status$"))
             .and(body_json(body));
         self.mock_endpoint(mock, UpdatePresenceEndpoint)
+    }
+
+    /// Create a prebuilt mock for the endpoint used to get the presence of a
+    /// user.
+    pub fn mock_get_presence(&self, user_id: &UserId) -> MockEndpoint<'_, GetPresenceEndpoint> {
+        let mock = Mock::given(method("GET"))
+            .and(path(format!("/_matrix/client/v3/presence/{user_id}/status")));
+        self.mock_endpoint(mock, GetPresenceEndpoint)
     }
 
     /// Create a prebuilt mock for the endpoint used to discover the MatrixRTC
@@ -2245,8 +2274,8 @@ impl<'a, T> MockEndpoint<'a, T> {
     }
 
     /// Expect authentication with the given access token on this endpoint.
-    pub fn expect_access_token(mut self, access_token: &'static str) -> Self {
-        self.expected_access_token = ExpectedAccessToken::Custom(access_token);
+    pub fn expect_access_token(mut self, access_token: impl Into<&'static str>) -> Self {
+        self.expected_access_token = ExpectedAccessToken::Custom(access_token.into());
         self
     }
 
@@ -2444,6 +2473,21 @@ impl<'a, T> MockEndpoint<'a, T> {
         )
     }
 
+    /// Returns a mocked endpoint that emulates a rate-limited error.
+    ///
+    /// It responds with a 429 HTTP status code and an `M_LIMIT_EXCEEDED` Matrix
+    /// error code.
+    pub fn error_rate_limited(self) -> MatrixMock<'a> {
+        self.respond_with_code_and_json(
+            429,
+            json!({
+                "errcode": "M_LIMIT_EXCEEDED",
+                "error": "Too many requests",
+                "retry_after_ms": 2000
+            }),
+        )
+    }
+
     /// Returns a 200 OK response with the given JSON object as the body.
     pub fn ok_json<B: Serialize>(self, json: B) -> MatrixMock<'a> {
         self.respond_with_code_and_json(200, json)
@@ -2556,7 +2600,8 @@ impl wiremock::Match for ExpectedAccessToken {
     fn matches(&self, request: &Request) -> bool {
         match self {
             Self::Ignore => true,
-            Self::Default => Self::access_token(request) == Some("1234"),
+            Self::Default => Self::access_token(request)
+                .is_some_and(|token| token == TestAuthToken::AccessDefault),
             Self::Custom(token) => Self::access_token(request) == Some(token),
             Self::Any => Self::access_token(request).is_some(),
             Self::Missing => request.headers.get(&http::header::AUTHORIZATION).is_none(),
@@ -3907,14 +3952,7 @@ impl<'a> MockEndpoint<'a, RoomKeysVersionEndpoint> {
 
     /// Returns an endpoint that 429 errors when we get it
     pub fn error429(self) -> MatrixMock<'a> {
-        self.respond_with_code_and_json(
-            429,
-            json!({
-                "errcode": "M_LIMIT_EXCEEDED",
-                "error": "Too many requests",
-                "retry_after_ms": 2000
-            }),
-        )
+        self.error_rate_limited()
     }
 
     /// Returns an endpoint that 404 errors when we get it
@@ -4045,6 +4083,34 @@ impl<'a> MockEndpoint<'a, ReportRoomEndpoint> {
 
     /// Returns a successful room report request.
     pub fn ok(self) -> MatrixMock<'a> {
+        self.ok_empty_json()
+    }
+}
+
+/// A prebuilt mock for a `POST /_matrix/client/v3/users/{userId}/report`
+/// request.
+#[derive(Default)]
+pub struct ReportUserEndpoint {
+    unstable_path: bool,
+}
+
+impl<'a> MockEndpoint<'a, ReportUserEndpoint> {
+    /// Expects the unstable MSC4260 path instead of the stable v3 one.
+    pub fn match_unstable_path(mut self) -> Self {
+        self.endpoint.unstable_path = true;
+        self
+    }
+
+    /// Looks for the given reason in the body.
+    pub fn with_reason(self, reason: &str) -> Self {
+        Self { mock: self.mock.and(body_partial_json(json!({ "reason": reason }))), ..self }
+    }
+
+    /// Returns a successful user report request.
+    pub fn ok(mut self) -> MatrixMock<'a> {
+        let prefix = if self.endpoint.unstable_path { "unstable/org.matrix.msc4260" } else { "v3" };
+        self.mock =
+            self.mock.and(path_regex(format!(r"^/_matrix/client/{prefix}/users/[^/]+/report$")));
         self.ok_empty_json()
     }
 }
@@ -4392,10 +4458,10 @@ impl<'a> MockEndpoint<'a, UploadCrossSigningSignaturesEndpoint> {
 }
 
 /// A prebuilt mock for the MSC3814 `GET /dehydrated_device` request.
-#[cfg(feature = "e2e-encryption")]
+#[cfg(feature = "unstable-msc3814")]
 pub struct GetDehydratedDeviceEndpoint;
 
-#[cfg(feature = "e2e-encryption")]
+#[cfg(feature = "unstable-msc3814")]
 impl<'a> MockEndpoint<'a, GetDehydratedDeviceEndpoint> {
     /// Returns a successful response carrying the given dehydrated device.
     pub fn ok(self, device_id: &DeviceId, device_data: Value) -> MatrixMock<'a> {
@@ -4419,10 +4485,10 @@ impl<'a> MockEndpoint<'a, GetDehydratedDeviceEndpoint> {
 }
 
 /// A prebuilt mock for the MSC3814 `PUT /dehydrated_device` request.
-#[cfg(feature = "e2e-encryption")]
+#[cfg(feature = "unstable-msc3814")]
 pub struct PutDehydratedDeviceEndpoint;
 
-#[cfg(feature = "e2e-encryption")]
+#[cfg(feature = "unstable-msc3814")]
 impl<'a> MockEndpoint<'a, PutDehydratedDeviceEndpoint> {
     /// Returns a successful response echoing the supplied device ID.
     pub fn ok(self, device_id: &DeviceId) -> MatrixMock<'a> {
@@ -4447,10 +4513,10 @@ impl<'a> MockEndpoint<'a, PutDehydratedDeviceEndpoint> {
 }
 
 /// A prebuilt mock for the MSC3814 `DELETE /dehydrated_device` request.
-#[cfg(feature = "e2e-encryption")]
+#[cfg(feature = "unstable-msc3814")]
 pub struct DeleteDehydratedDeviceEndpoint;
 
-#[cfg(feature = "e2e-encryption")]
+#[cfg(feature = "unstable-msc3814")]
 impl<'a> MockEndpoint<'a, DeleteDehydratedDeviceEndpoint> {
     /// Returns a successful response echoing the deleted device ID.
     pub fn ok(self, device_id: &DeviceId) -> MatrixMock<'a> {
@@ -4473,10 +4539,10 @@ impl<'a> MockEndpoint<'a, DeleteDehydratedDeviceEndpoint> {
 
 /// A prebuilt mock for the MSC3814 `POST /dehydrated_device/{device_id}/events`
 /// request.
-#[cfg(feature = "e2e-encryption")]
+#[cfg(feature = "unstable-msc3814")]
 pub struct DehydratedDeviceEventsEndpoint;
 
-#[cfg(feature = "e2e-encryption")]
+#[cfg(feature = "unstable-msc3814")]
 impl<'a> MockEndpoint<'a, DehydratedDeviceEventsEndpoint> {
     /// Returns a successful response with the supplied events array and an
     /// optional pagination cursor.
@@ -5042,13 +5108,13 @@ pub struct LoginResponseTemplate200 {
 
 impl LoginResponseTemplate200 {
     /// Constructor for a response with the given minimal expected fields.
-    pub fn new<T1: Into<OwnedDeviceId>, T2: Into<OwnedUserId>>(
-        access_token: &str,
-        device_id: T1,
-        user_id: T2,
+    pub fn new(
+        access_token: impl Into<String>,
+        device_id: impl Into<OwnedDeviceId>,
+        user_id: impl Into<OwnedUserId>,
     ) -> Self {
         Self {
-            access_token: Some(access_token.to_owned()),
+            access_token: Some(access_token.into()),
             device_id: Some(device_id.into()),
             user_id: Some(user_id.into()),
             ..Default::default()
@@ -5059,7 +5125,7 @@ impl LoginResponseTemplate200 {
     /// fields.
     pub fn with_default_fields() -> Self {
         Self {
-            access_token: Some("1234".to_owned()),
+            access_token: Some(TestAuthToken::AccessDefault.into()),
             device_id: Some(TestDevice::Default.into()),
             user_id: Some(User::Default.into()),
             ..Default::default()
@@ -5073,8 +5139,8 @@ impl LoginResponseTemplate200 {
     }
 
     /// sets refresh_token
-    pub fn refresh_token(mut self, value: &str) -> Self {
-        self.refresh_token = Some(value.to_owned());
+    pub fn refresh_token(mut self, value: impl Into<String>) -> Self {
+        self.refresh_token = Some(value.into());
         self
     }
 
@@ -5095,9 +5161,19 @@ impl<'a> MockEndpoint<'a, RegisterEndpoint> {
     /// Returns a successful default response.
     pub fn ok(self) -> MatrixMock<'a> {
         self.ok_json(json!({
-            "access_token": "1234",
+            "access_token": TestAuthToken::AccessDefault,
             "device_id": TestDevice::Default,
             "user_id": User::Default,
+        }))
+    }
+
+    /// Returns a successful default response including a refresh token.
+    pub fn ok_with_refresh_token(self) -> MatrixMock<'a> {
+        self.ok_json(json!({
+            "access_token": TestAuthToken::AccessDefault,
+            "device_id": TestDevice::Default,
+            "user_id": User::Default,
+            "refresh_token": TestAuthToken::RefreshDefault,
         }))
     }
 
@@ -5110,6 +5186,38 @@ impl<'a> MockEndpoint<'a, RegisterEndpoint> {
                 "error": "Invalid password",
             }),
         )
+    }
+}
+
+/// A prebuilt mock for the `POST /_matrix/client/v3/refresh` endpoint.
+pub struct RefreshEndpoint;
+
+impl<'a> MockEndpoint<'a, RefreshEndpoint> {
+    /// Returns a successful default response.
+    pub fn ok(self) -> MatrixMock<'a> {
+        self.ok_with_both_tokens(TestAuthToken::AccessAlt1, TestAuthToken::RefreshAlt1)
+    }
+
+    /// Returns a successful default response including both an access token and
+    /// a refresh token.
+    pub fn ok_with_both_tokens<'b, 'c>(
+        self,
+        access_token: impl Into<&'b str>,
+        refresh_token: impl Into<&'c str>,
+    ) -> MatrixMock<'a> {
+        self.ok_json(json!({
+            "access_token": access_token.into(),
+            "refresh_token": refresh_token.into(),
+            "expires_in_ms": 432_000_000,
+        }))
+    }
+
+    /// Returns a successful default response including only an access token.
+    pub fn ok_with_access_token<'b>(self, access_token: impl Into<&'b str>) -> MatrixMock<'a> {
+        self.ok_json(json!({
+            "access_token": access_token.into(),
+            "expires_in_ms": 432_000_000,
+        }))
     }
 }
 
@@ -5955,6 +6063,16 @@ impl<'a> MockEndpoint<'a, UpdatePresenceEndpoint> {
     /// Returns a successful empty response.
     pub fn ok(self) -> MatrixMock<'a> {
         self.ok_empty_json()
+    }
+}
+
+/// A prebuilt mock for `GET /_matrix/client/v3/presence/{userId}/status`.
+pub struct GetPresenceEndpoint;
+
+impl<'a> MockEndpoint<'a, GetPresenceEndpoint> {
+    /// Returns a successful response with the given presence state.
+    pub fn ok(self, presence: &PresenceState) -> MatrixMock<'a> {
+        self.ok_json(json!({ "presence": presence.as_str() }))
     }
 }
 

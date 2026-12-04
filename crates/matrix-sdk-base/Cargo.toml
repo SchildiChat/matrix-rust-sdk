@@ -7,7 +7,7 @@ license = "Apache-2.0"
 name = "matrix-sdk-base"
 repository = "https://github.com/matrix-org/matrix-rust-sdk"
 rust-version.workspace = true
-version = "0.19.1"
+version = "0.20.0"
 
 [package.metadata.docs.rs]
 all-features = true
@@ -46,6 +46,12 @@ experimental-encrypted-state-events = [
 experimental-push-secrets = [
     "e2e-encryption",
     "matrix-sdk-crypto?/experimental-push-secrets"
+]
+
+# Enable experimental support for dehydrated devices
+unstable-msc3814 = [
+    "experimental-push-secrets",
+    "matrix-sdk-crypto?/unstable-msc3814"
 ]
 
 uniffi = ["dep:uniffi", "matrix-sdk-crypto?/uniffi", "matrix-sdk-common/uniffi"]
@@ -88,7 +94,7 @@ as_variant.workspace = true
 assert_matches = { workspace = true, optional = true }
 async-trait.workspace = true
 bitflags = { workspace = true, features = ["serde"] }
-decancer = { version = "3.3.3", default-features = false }
+decancer = { version = "4.0.0", default-features = false }
 eyeball = { workspace = true, features = ["async-lock"] }
 eyeball-im.workspace = true
 futures-util.workspace = true

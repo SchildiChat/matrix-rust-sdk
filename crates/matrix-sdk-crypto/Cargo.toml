@@ -7,7 +7,7 @@ license = "Apache-2.0"
 name = "matrix-sdk-crypto"
 repository = "https://github.com/matrix-org/matrix-rust-sdk"
 rust-version = { workspace = true }
-version = "0.19.1"
+version = "0.20.0"
 include = [".cargo/mermaid.html", "**/*.rs"]
 
 [package.metadata.docs.rs]
@@ -52,6 +52,10 @@ testing = ["matrix-sdk-test"]
 # https://github.com/matrix-org/matrix-spec-proposals/pull/4385
 experimental-push-secrets = []
 
+# Enable experimental support for dehydrated devices; see
+# https://github.com/matrix-org/matrix-spec-proposals/pull/3814
+unstable-msc3814 = ["experimental-push-secrets", "ruma/unstable-msc3814"]
+
 # Enable experimental support for verifying user identities via X.509 certificates
 experimental-x509-identity-verification = ["dep:cms", "dep:pkcs1", "dep:sha2_0_10"]
 
@@ -59,7 +63,7 @@ experimental-x509-identity-verification = ["dep:cms", "dep:pkcs1", "dep:sha2_0_1
 rust-x509-verifier-impl = ["experimental-x509-identity-verification", "dep:rustls", "dep:rustls-pki-types", "dep:rustls-webpki", "dep:ring"]
 
 [dependencies]
-aes = { version = "0.9.3", default-features = false }
+aes = { version = "0.9.4", default-features = false }
 as_variant.workspace = true
 async-trait.workspace = true
 bs58 = { version = "0.5.1", default-features = false, features = ["std"] }
@@ -81,10 +85,10 @@ pkcs1 = { version = "0.7.5", default-features = false, optional = true }
 rand.workspace = true
 ring = { version = "0.17.14", optional = true, features = ["wasm32_unknown_unknown_js"] }
 rmp-serde.workspace = true
-ruma = { workspace = true, features = ["rand", "unstable-msc3814"] }
+ruma = { workspace = true, features = ["rand"] }
 rustls = { workspace = true, optional = true, default-features = false, features = ["std", "ring"] }
-rustls-pki-types = { version = "1.15.1", optional = true, default-features = false, features = ["alloc", "web"] }
-rustls-webpki = { version = "0.103.16", default-features = false, optional = true }
+rustls-pki-types = { version = "1.16.0", optional = true, default-features = false, features = ["alloc", "web"] }
+rustls-webpki = { version = "0.103.17", default-features = false, optional = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json.workspace = true
 sha2.workspace = true
@@ -129,8 +133,8 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 # The x509 tests use rust-x509-verifier-impl, so we need its dependencies
 ring = { version = "0.17.14", features = ["wasm32_unknown_unknown_js"] }
 rustls = { workspace = true, default-features = false, features = ["std", "ring"] }
-rustls-webpki = { version = "0.103.15", default-features = false }
-rustls-pki-types = { version = "1.15.1", default-features = false, features = ["alloc", "web"] }
+rustls-webpki = { version = "0.103.17", default-features = false }
+rustls-pki-types = { version = "1.16.0", default-features = false, features = ["alloc", "web"] }
 
 [lints]
 workspace = true

@@ -47,12 +47,17 @@ use matrix_sdk_base::{
     sync::{Notification, RoomUpdates},
     task_monitor::TaskMonitor,
 };
-use matrix_sdk_common::{cross_process_lock::CrossProcessLockConfig, sleep::sleep, ttl::TtlValue};
+use matrix_sdk_common::{
+    cross_process_lock::{CrossProcessLockConfig, MappedCrossProcessLockState},
+    sleep::sleep,
+    ttl::TtlValue,
+};
 #[cfg(feature = "e2e-encryption")]
 use ruma::events::{InitialStateEvent, room::encryption::RoomEncryptionEventContent};
 use ruma::{
-    DeviceId, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedRoomOrAliasId, OwnedServerName,
-    OwnedUserId, RoomAliasId, RoomId, RoomOrAliasId, ServerName, UInt, UserId,
+    DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedEventId, OwnedRoomId,
+    OwnedRoomOrAliasId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId, RoomOrAliasId,
+    ServerName, UInt, UserId,
     api::{
         FeatureFlag, MatrixVersion, Metadata, OutgoingRequest, SupportedVersions,
         client::{
@@ -67,7 +72,8 @@ use ruma::{
             knock::knock_room,
             media,
             membership::{join_room_by_id, join_room_by_id_or_alias},
-            presence::set_presence as set_presence_status,
+            presence::{get_presence, set_presence as set_presence_status},
+            reporting::report_user,
             retention::get_retention_configuration,
             room::create_room,
             rtc::{
@@ -235,6 +241,12 @@ pub(crate) struct ClientLocks {
     /// Look at the [`Account::mark_as_dm()`] method for a more detailed
     /// explanation.
     pub(crate) mark_as_dm_lock: Mutex<()>,
+
+    /// Lock ensuring that only a single image pack may be enabled or disabled
+    /// globally at once. Look at the
+    /// [`Account::set_image_pack_enabled_globally()`] method for a more
+    /// detailed explanation.
+    pub(crate) image_pack_rooms_lock: Mutex<()>,
 
     /// Lock ensuring that only a single secret store is getting opened at the
     /// same time.
@@ -671,9 +683,12 @@ impl Client {
         &self.inner.base_client
     }
 
-    /// The underlying HTTP client.
-    pub fn http_client(&self) -> &reqwest::Client {
-        &self.inner.http_client.inner
+    /// The [`HttpClient`] used by this client, with its [`RequestConfig`]
+    /// retry and concurrency limits.
+    ///
+    /// Use [`HttpClient::raw()`] to get the underlying [`reqwest::Client`].
+    pub fn http_client(&self) -> &HttpClient {
+        &self.inner.http_client
     }
 
     pub(crate) fn locks(&self) -> &ClientLocks {
@@ -952,6 +967,12 @@ impl Client {
         self.send(request).await?;
 
         Ok(())
+    }
+
+    /// Fetch the presence of a user from the homeserver.
+    pub async fn fetch_presence(&self, user_id: &UserId) -> Result<get_presence::v3::Response> {
+        let request = get_presence::v3::Request::new(user_id.to_owned());
+        Ok(self.send(request).await?)
     }
 
     /// Get the current tokens for this session.
@@ -1921,6 +1942,10 @@ impl Client {
 
     /// Log out the current session using the proper authentication API.
     ///
+    /// Once the session is logged out, the background work of the
+    /// [`EventCache`] (automatic back-paginations, redecryption of UTDs, search
+    /// indexing…) is stopped, since it can't make any request anymore.
+    ///
     /// # Errors
     ///
     /// Returns an error if the session is not authenticated or if an error
@@ -1930,10 +1955,15 @@ impl Client {
         match auth_api {
             AuthApi::Matrix(matrix_auth) => {
                 matrix_auth.logout().await?;
-                Ok(())
             }
-            AuthApi::OAuth(oauth) => Ok(oauth.logout().await?),
+            AuthApi::OAuth(oauth) => oauth.logout().await?,
         }
+
+        if let Some(event_cache) = self.event_cache() {
+            event_cache.shut_down();
+        }
+
+        Ok(())
     }
 
     /// Get or upload a sync filter.
@@ -3203,7 +3233,6 @@ impl Client {
 
     /// Obtain a token to authenticate with a LiveKit SFU, by calling the
     /// homeserver's `/rtc/livekit/get_token` endpoint
-    /// ([MSC4195](https://github.com/matrix-org/matrix-spec-proposals/pull/4195)).
     ///
     /// # Arguments
     ///
@@ -3226,17 +3255,15 @@ impl Client {
         slot_id: String,
         member_id: String,
         server_name: Option<OwnedServerName>,
-    ) -> HttpResult<get_token::msc4195::Response> {
+    ) -> HttpResult<get_token::v1::Response> {
         let request =
-            assign!(get_token::msc4195::Request::new(url, room_id, slot_id, member_id), {
-                server_name
-            });
+            assign!(get_token::v1::Request::new(url, room_id, slot_id, member_id), { server_name });
         self.send(request).await
     }
 
     /// Hand the delayed leave event of a MatrixRTC session over to the
     /// homeserver, by calling its `/rtc/livekit/delegate_delayed_leave`
-    /// endpoint ([MSC4195](https://github.com/matrix-org/matrix-spec-proposals/pull/4195)).
+    /// endpoint.
     ///
     /// The homeserver then takes care of keeping the delayed event alive
     /// while the user is connected to the LiveKit SFU, and lets it be sent
@@ -3252,6 +3279,9 @@ impl Client {
     /// * `delay_id` - The ID of the delayed `m.rtc.member` leave event to
     ///   delegate.
     ///
+    /// The stable endpoint is used if the homeserver advertises the
+    /// `org.matrix.msc4195.stable` feature, the unstable one otherwise.
+    ///
     /// Homeservers that don't implement the endpoint respond with an
     /// `M_UNRECOGNIZED` error, which is returned as-is.
     pub async fn rtc_livekit_delegate_delayed_leave(
@@ -3261,10 +3291,9 @@ impl Client {
         slot_id: String,
         member_id: String,
         delay_id: String,
-    ) -> HttpResult<delegate_delayed_leave::msc4195::Response> {
-        let request = delegate_delayed_leave::msc4195::Request::new(
-            url, room_id, slot_id, member_id, delay_id,
-        );
+    ) -> HttpResult<delegate_delayed_leave::v1::Response> {
+        let request =
+            delegate_delayed_leave::v1::Request::new(url, room_id, slot_id, member_id, delay_id);
         self.send(request).await
     }
 
@@ -3386,7 +3415,8 @@ impl Client {
     /// Fetch the server's message retention policy configuration.
     ///
     /// Returns the server-level retention policy limits and any per-room
-    /// overrides defined by the server.
+    /// overrides defined by the server, or `None` if the homeserver doesn't
+    /// implement the endpoint.
     ///
     /// This always makes a request to the homeserver. On success, the
     /// response is stored in the client's cache and persisted in the state
@@ -3399,8 +3429,13 @@ impl Client {
     /// for more info.
     pub async fn fetch_retention_configuration(
         &self,
-    ) -> HttpResult<get_retention_configuration::msc1763::Response> {
-        let response = self.send(get_retention_configuration::msc1763::Request::default()).await?;
+    ) -> HttpResult<Option<get_retention_configuration::msc1763::Response>> {
+        let response =
+            match self.send(get_retention_configuration::msc1763::Request::default()).await {
+                Ok(response) => response,
+                Err(error) if error.is_endpoint_not_implemented() => return Ok(None),
+                Err(error) => return Err(error),
+            };
         let value = TtlValue::new(response.clone());
 
         if let Err(error) = self
@@ -3416,7 +3451,7 @@ impl Client {
 
         self.inner.caches.retention_configuration.set(Some(value));
 
-        Ok(response)
+        Ok(Some(response))
     }
 
     /// Get the server's message retention policy configuration, from the cache
@@ -3427,32 +3462,31 @@ impl Client {
     /// that request fails (e.g. because there is no connectivity) and a stale
     /// value is cached, the stale value is returned instead. The only
     /// exception is when the homeserver doesn't implement the endpoint, in
-    /// which case the error is always returned.
+    /// which case `None` is always returned.
     ///
     /// See
     /// [MSC1763](https://github.com/matrix-org/matrix-spec-proposals/pull/1763)
     /// for more info.
     pub async fn retention_configuration(
         &self,
-    ) -> HttpResult<get_retention_configuration::msc1763::Response> {
+    ) -> HttpResult<Option<get_retention_configuration::msc1763::Response>> {
         let cached = self.inner.caches.retention_configuration.get();
 
         if let Some(cached) = &cached
             && !cached.has_expired_after(RETENTION_CONFIGURATION_TTL)
         {
-            return Ok(cached.data().clone());
+            return Ok(Some(cached.data().clone()));
         }
 
         match self.fetch_retention_configuration().await {
             Ok(response) => Ok(response),
-            Err(error) if error.is_endpoint_not_implemented() => Err(error),
             Err(error) => match cached {
                 Some(cached) => {
                     warn!(
                         "failed to refresh the retention configuration, using the stale cached \
                          value: {error}"
                     );
-                    Ok(cached.into_data())
+                    Ok(Some(cached.into_data()))
                 }
                 None => Err(error),
             },
@@ -3474,6 +3508,85 @@ impl Client {
         &self,
     ) -> Subscriber<Option<TtlValue<get_retention_configuration::msc1763::Response>>> {
         self.inner.caches.retention_configuration.subscribe()
+    }
+
+    /// Clears the current retention configuration value.
+    #[cfg(test)]
+    pub fn clear_retention_configuration(&self) {
+        _ = self.inner.caches.retention_configuration.take();
+    }
+
+    /// Find the IDs of the non-state events in the event cache store that have
+    /// expired according to the effective message retention policy of their
+    /// room, as of `now`.
+    ///
+    /// This gets the up-to-date retention configuration from the cache, or, if
+    /// missing or outdated, from the homeserver with
+    /// [`Self::fetch_retention_configuration`]. If the homeserver doesn't
+    /// implement MSC1763, nothing is expired and an empty map is returned.
+    ///
+    /// Then, for each known room, its effective retention policy is computed
+    /// with [`Room::effective_retention_with_server_config`]. If it has a
+    /// `max_lifetime`, every non-state event stored in the event cache whose
+    /// `origin_server_ts` is strictly older than `now - max_lifetime` is
+    /// considered expired. State events are never returned, since they're
+    /// needed to compute the room state.
+    ///
+    /// See
+    /// [MSC1763](https://github.com/matrix-org/matrix-spec-proposals/pull/1763)
+    /// for more info.
+    pub async fn find_expired_events(
+        &self,
+        now: MilliSecondsSinceUnixEpoch,
+    ) -> Result<Vec<OwnedEventId>> {
+        let config = match self.retention_configuration().await {
+            Ok(Some(config)) => config,
+            Ok(None) => {
+                warn!(
+                    "No server retention configuration found, effective configurations cannot be computed."
+                );
+                return Ok(Vec::new());
+            }
+            Err(error) if error.is_endpoint_not_implemented() => {
+                debug!(
+                    "The homeserver doesn't support MSC1763 retention policies, no events expire"
+                );
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error.into()),
+        };
+
+        let store = match self.event_cache_store().lock().await? {
+            MappedCrossProcessLockState::Clean(store)
+            | MappedCrossProcessLockState::Dirty(store) => store,
+        };
+
+        let now_ms = u64::from(now.get());
+        let mut expired_event_ids = Vec::new();
+
+        for room in self.rooms() {
+            let Some(max_lifetime) = room
+                .effective_retention_with_server_config(&config)
+                .and_then(|retention| retention.max_lifetime())
+            else {
+                // There is no max_lifetime so nothing to do for this room
+                continue;
+            };
+
+            let max_lifetime_ms = u64::try_from(max_lifetime.as_millis()).unwrap_or(u64::MAX);
+            let cutoff_ms = now_ms.saturating_sub(max_lifetime_ms);
+
+            // State events are kept, since they're part of the room state: only
+            // look for events without a `state_key`.
+            let events = store
+                .find_events_with_state_key_before_timestamp(room.room_id(), None, cutoff_ms)
+                .await?;
+
+            expired_event_ids
+                .extend(events.iter().filter_map(|event| event.event_id().map(ToOwned::to_owned)));
+        }
+
+        Ok(expired_event_ids)
     }
 
     /// Delete the given devices from the server.
@@ -4197,6 +4310,25 @@ impl Client {
         self.base_client().is_user_ignored(user_id).await
     }
 
+    /// Reports a user to the homeserver admins.
+    ///
+    /// # Arguments
+    ///
+    /// - `user_id` - The ID of the user being reported.
+    /// - `reason` - The reason for the user being reported (can be blank).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the user is not found.
+    pub async fn report_user(
+        &self,
+        user_id: &UserId,
+        reason: String,
+    ) -> Result<report_user::v3::Response> {
+        let request = report_user::v3::Request::new(user_id.to_owned(), reason);
+        Ok(self.send(request).await?)
+    }
+
     /// Gets the `max_upload_size` value from the homeserver, getting either a
     /// cached value or with a `/_matrix/client/v1/media/config` request if it's
     /// missing.
@@ -4622,20 +4754,23 @@ pub(crate) mod tests {
     #[cfg(target_family = "wasm")]
     wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
 
-    use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
+    use matrix_sdk_common::cross_process_lock::{
+        CrossProcessLockConfig, MappedCrossProcessLockState,
+    };
     use ruma::{
-        RoomId, ServerName, UserId,
+        MilliSecondsSinceUnixEpoch, RoomId, ServerName, UserId,
         api::{
             FeatureFlag, MatrixVersion,
             client::{
                 retention::{
-                    RoomIdOrAllRooms, get_retention_configuration::msc1763::RetentionLimits,
+                    RoomIdOrAllRooms,
+                    get_retention_configuration::msc1763::{LifetimeLimits, RetentionLimits},
                 },
                 room::create_room::v3::Request as CreateRoomRequest,
                 rtc::{LiveKitRtcTransport, RtcTransport},
             },
         },
-        assign,
+        assign, event_id,
         events::{
             ignored_user_list::IgnoredUserListEventContent,
             invite_permission_config::{
@@ -4646,7 +4781,7 @@ pub(crate) mod tests {
         },
         owned_device_id,
         presence::PresenceState,
-        room_alias_id,
+        room_alias_id, room_id, user_id,
     };
     use serde_json::json;
     use stream_assert::{assert_next_matches, assert_pending};
@@ -4801,6 +4936,19 @@ pub(crate) mod tests {
             .expect("presence should update");
 
         assert_eq!(client.sync_presence(), PresenceState::Offline);
+    }
+
+    #[async_test]
+    async fn test_fetch_presence_returns_the_users_presence() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let alice = user_id!("@alice:example.org");
+
+        server.mock_get_presence(alice).ok(&PresenceState::Unavailable).expect(1).mount().await;
+
+        let response = client.fetch_presence(alice).await.expect("presence lookup should succeed");
+
+        assert_eq!(response.presence, PresenceState::Unavailable);
     }
 
     #[async_test]
@@ -5037,6 +5185,68 @@ pub(crate) mod tests {
         let unstable_features = client.unstable_features().await.unwrap();
         assert!(unstable_features.contains(&FeatureFlag::from("org.matrix.e2e_cross_signing")));
         assert!(!unstable_features.contains(&FeatureFlag::from("you.shall.pass")));
+    }
+
+    #[async_test]
+    async fn test_rtc_livekit_endpoints_path_selection() {
+        use wiremock::{
+            Mock, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        for (stable, prefix) in
+            [(false, "/_matrix/client/unstable/io.element.msc4195"), (true, "/_matrix/client/v1")]
+        {
+            let server = MatrixMockServer::new().await;
+            let client = server.client_builder().no_server_versions().build().await;
+
+            server
+                .mock_versions()
+                .with_feature("org.matrix.msc4195.stable", stable)
+                .ok()
+                .mock_once()
+                .mount()
+                .await;
+
+            Mock::given(method("POST"))
+                .and(path(format!("{prefix}/rtc/livekit/get_token")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "jwt": "the-jwt" })))
+                .expect(1)
+                .mount(server.server())
+                .await;
+
+            Mock::given(method("POST"))
+                .and(path(format!("{prefix}/rtc/livekit/delegate_delayed_leave")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+                .expect(1)
+                .mount(server.server())
+                .await;
+
+            let room_id = ruma::owned_room_id!("!1:example.org");
+
+            let response = client
+                .rtc_livekit_get_token(
+                    "wss://livekit.example.org".to_owned(),
+                    room_id.clone(),
+                    "m.call".to_owned(),
+                    "member-id".to_owned(),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.jwt, "the-jwt");
+
+            client
+                .rtc_livekit_delegate_delayed_leave(
+                    "wss://livekit.example.org".to_owned(),
+                    room_id,
+                    "m.call".to_owned(),
+                    "member-id".to_owned(),
+                    "delay-id".to_owned(),
+                )
+                .await
+                .unwrap();
+        }
     }
 
     #[async_test]
@@ -6683,7 +6893,7 @@ pub(crate) mod tests {
 
         let response = client.fetch_retention_configuration().await;
         assert!(response.is_ok());
-        let response = response.unwrap();
+        let response = response.unwrap().unwrap();
         assert!(response.policies.is_empty());
         assert!(response.limits.max_lifetime.is_none());
         assert!(response.limits.min_lifetime.is_none());
@@ -6762,7 +6972,7 @@ pub(crate) mod tests {
             .expect("the retention configuration should have been loaded from the store");
         assert_eq!(cached.data().policies.len(), 1);
 
-        let config = client.retention_configuration().await.unwrap();
+        let config = client.retention_configuration().await.unwrap().unwrap();
         assert_eq!(config.policies.len(), 1);
     }
 
@@ -6808,11 +7018,12 @@ pub(crate) mod tests {
                 .mount_as_scoped()
                 .await;
 
-            let config = client.retention_configuration().await.unwrap();
+            let config = client.retention_configuration().await.unwrap().unwrap();
             assert_eq!(config.policies.len(), 1);
         }
 
-        // The homeserver doesn't implement the endpoint: the error is returned.
+        // The homeserver doesn't implement the endpoint: `None` is returned,
+        // even though a stale value is cached.
         {
             let _guard = server
                 .mock_get_retention_configuration()
@@ -6821,8 +7032,183 @@ pub(crate) mod tests {
                 .mount_as_scoped()
                 .await;
 
-            let error = client.retention_configuration().await.unwrap_err();
-            assert!(error.is_endpoint_not_implemented());
+            let config = client.retention_configuration().await.unwrap();
+            assert!(config.is_none());
+        }
+    }
+
+    #[async_test]
+    async fn test_find_expired_events() {
+        const ONE_DAY_MS: u64 = 24 * 60 * 60 * 1000;
+        let now = MilliSecondsSinceUnixEpoch(UInt::new(ONE_DAY_MS * 10).unwrap()); // 10 days.
+        let now_ms = u64::from(now.get());
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
+        // A room with a 1 day `max_lifetime`, and a room without a policy.
+        let room_with_retention = room_id!("!with_retention:b.c");
+        let room_without_retention = room_id!("!without_retention:b.c");
+        let f = EventFactory::new().sender(user_id!("@alice:b.c"));
+
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_with_retention).add_state_event(
+                    f.event(
+                        RoomRetentionEventContent::new()
+                            .at_most(Duration::from_millis(ONE_DAY_MS))
+                            .unwrap(),
+                    )
+                    .state_key(""),
+                ),
+            )
+            .await;
+        server.sync_joined_room(&client, room_without_retention).await;
+
+        // Save some events in the event cache store.
+        {
+            let store = match client.event_cache_store().lock().await.unwrap() {
+                MappedCrossProcessLockState::Clean(store)
+                | MappedCrossProcessLockState::Dirty(store) => store,
+            };
+
+            for (room_id, event) in [
+                // Expired.
+                (
+                    room_with_retention,
+                    f.text_msg("old")
+                        .event_id(event_id!("$old"))
+                        .server_ts(now_ms - 2 * ONE_DAY_MS)
+                        .into_event(),
+                ),
+                // Not expired yet.
+                (
+                    room_with_retention,
+                    f.text_msg("recent")
+                        .event_id(event_id!("$recent"))
+                        .server_ts(now_ms - ONE_DAY_MS / 2)
+                        .into_event(),
+                ),
+                // Expired, but it's a state event.
+                (
+                    room_with_retention,
+                    f.room_name("old name")
+                        .event_id(event_id!("$old_state"))
+                        .server_ts(now_ms - 2 * ONE_DAY_MS)
+                        .into_event(),
+                ),
+                // No retention policy in this room.
+                (
+                    room_without_retention,
+                    f.text_msg("old")
+                        .event_id(event_id!("$old_no_retention"))
+                        .server_ts(now_ms - 2 * ONE_DAY_MS)
+                        .into_event(),
+                ),
+            ] {
+                store.save_event(room_id, event).await.unwrap();
+            }
+        }
+
+        // The homeserver doesn't implement MSC1763: nothing expires.
+        {
+            let _guard = server
+                .mock_get_retention_configuration()
+                .error_unrecognized()
+                .mock_once()
+                .mount_as_scoped()
+                .await;
+
+            assert!(client.find_expired_events(now).await.unwrap().is_empty());
+        }
+
+        // The homeserver implements MSC1763 without policies or limits: the
+        // room state events apply.
+        {
+            client.clear_retention_configuration();
+
+            let _guard = server
+                .mock_get_retention_configuration()
+                .ok_empty()
+                .mock_once()
+                .mount_as_scoped()
+                .await;
+
+            let expired = client.find_expired_events(now).await.unwrap();
+            assert_eq!(expired, vec![event_id!("$old").to_owned()]);
+        }
+
+        // A server default policy applies to the room without a policy too.
+        {
+            client.clear_retention_configuration();
+
+            let _guard = server
+                .mock_get_retention_configuration()
+                .ok(
+                    BTreeMap::from([(
+                        RoomIdOrAllRooms::AllRooms,
+                        RoomRetentionEventContent::new()
+                            .at_most(Duration::from_millis(ONE_DAY_MS))
+                            .unwrap(),
+                    )]),
+                    RetentionLimits::default(),
+                )
+                .mock_once()
+                .mount_as_scoped()
+                .await;
+
+            let mut expired = client.find_expired_events(now).await.unwrap();
+            expired.sort();
+            assert_eq!(
+                expired,
+                vec![event_id!("$old").to_owned(), event_id!("$old_no_retention").to_owned()]
+            );
+        }
+
+        // Server limits + a room retention policy are combined: the room
+        // retention one is clamped to the server limits.
+        {
+            client.clear_retention_configuration();
+
+            // The retention policy of the room_with_retention is 1 day, but the
+            // server limit says the max lifetime can be at most 1 minute, so
+            // its effective max lifetime is 1 minute.
+            //
+            // On the other hand, there is no default policy, so no retention is
+            // applied to room_without_retention.
+            let max_lifetime_limit = Duration::from_mins(1);
+            let _guard = server
+                .mock_get_retention_configuration()
+                .ok(
+                    BTreeMap::default(),
+                    RetentionLimits::new(
+                        None,
+                        Some(
+                            LifetimeLimits::from_range(Duration::ZERO..max_lifetime_limit).unwrap(),
+                        ),
+                    ),
+                )
+                .mock_once()
+                .mount_as_scoped()
+                .await;
+
+            let mut expired = client.find_expired_events(now).await.unwrap();
+            expired.sort();
+            assert_eq!(
+                expired,
+                vec![event_id!("$old").to_owned(), event_id!("$recent").to_owned()]
+            );
+        }
+
+        // Other errors are propagated.
+        {
+            client.clear_retention_configuration();
+
+            let _guard =
+                server.mock_get_retention_configuration().error500().mount_as_scoped().await;
+
+            client.find_expired_events(now).await.unwrap_err();
         }
     }
 

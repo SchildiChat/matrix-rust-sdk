@@ -82,7 +82,7 @@ async fn test_left_room() -> Result<()> {
         .network_timeout(Duration::from_secs(3))
         .add_list(
             SlidingSyncList::builder("all")
-                .sync_mode(SlidingSyncMode::new_selective().add_range(0..=20))
+                .sync_mode(SlidingSyncMode::new_selective().range(0..=20))
                 .required_state(vec![(StateEventType::RoomMember, "$ME".to_owned())]),
         )
         .build()
@@ -175,7 +175,7 @@ async fn test_room_avatar_group_conversation() -> Result<()> {
         .network_timeout(Duration::from_secs(2))
         .add_list(
             SlidingSyncList::builder("all")
-                .sync_mode(SlidingSyncMode::new_selective().add_range(0..=20))
+                .sync_mode(SlidingSyncMode::new_selective().range(0..=20))
                 .required_state(vec![(StateEventType::RoomAvatar, "".to_owned())]),
         )
         .build()
@@ -319,7 +319,7 @@ async fn test_joined_user_can_create_push_context_with_room_list_service() -> Re
 
     let alice = Client::builder()
         .homeserver_url(hs)
-        .sliding_sync_version_builder(VersionBuilder::Native)
+        .sliding_sync_version_builder(VersionBuilder::Unstable)
         .build()
         .await
         .unwrap();
@@ -430,13 +430,13 @@ async fn test_room_notification_count() -> Result<()> {
             .with_account_data_extension(
                 assign!(http::request::AccountData::default(), { enabled: Some(true) }),
             )
-            .with_e2ee_extension(assign!(http::request::E2EE::default(), { enabled: Some(true) }))
+            .with_e2ee_extension(assign!(http::request::E2EE::default(), { enabled: true }))
             .with_to_device_extension(
-                assign!(http::request::ToDevice::default(), { enabled: Some(true) }),
+                assign!(http::request::ToDevice::default(), { enabled: true }),
             )
             .add_list(
                 SlidingSyncList::builder("all")
-                    .sync_mode(SlidingSyncMode::new_selective().add_range(0..=20))
+                    .sync_mode(SlidingSyncMode::new_selective().range(0..=20))
                     .required_state(vec![(StateEventType::RoomMember, "$ME".to_owned())]),
             )
             .build()
@@ -938,7 +938,7 @@ async fn test_room_preview() -> Result<()> {
         .network_timeout(Duration::from_secs(30))
         .add_list(
             SlidingSyncList::builder("all")
-                .sync_mode(SlidingSyncMode::new_selective().add_range(0..=20))
+                .sync_mode(SlidingSyncMode::new_selective().range(0..=20))
                 .required_state(vec![
                     // Explicitly request all the state events we need to get a preview for a known
                     // room.

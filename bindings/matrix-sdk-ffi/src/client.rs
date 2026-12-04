@@ -12,6 +12,8 @@
 // See the License for that specific language governing permissions and
 // limitations under the License.
 
+#[cfg(feature = "experimental-prelude")]
+use std::ops::Deref;
 use std::{
     collections::{BTreeMap, HashMap},
     fmt::Debug,
@@ -24,6 +26,7 @@ use std::{
 use anyhow::{Context as _, anyhow};
 #[cfg(not(target_family = "wasm"))]
 use matrix_sdk::media::MediaFileHandle as SdkMediaFileHandle;
+pub use matrix_sdk::sliding_sync::Version as SdkSlidingSyncVersion;
 use matrix_sdk::{
     Account, AuthApi, AuthSession, Client as MatrixClient, Error, SessionChange, SessionTokens,
     ToDeviceMessage as SdkToDeviceMessage,
@@ -42,7 +45,9 @@ use matrix_sdk::{
         api::client::{
             account::request_openid_token,
             discovery::get_authorization_server_metadata::v1::Prompt as RumaOAuthPrompt,
+            presence::get_presence,
             push::{EmailPusherData, PusherIds, PusherInit, PusherKind as RumaPusherKind},
+            retention::{RoomIdOrAllRooms, get_retention_configuration},
             room::{Visibility, create_room},
             session::get_login_types,
             user_directory::search_users,
@@ -56,7 +61,6 @@ use matrix_sdk::{
         },
         serde::Raw,
     },
-    sliding_sync::Version as SdkSlidingSyncVersion,
     store::RoomLoadSettings as SdkRoomLoadSettings,
     sync::Notification,
     task_monitor::BackgroundTaskFailureReason,
@@ -135,6 +139,8 @@ use super::{
     room::{RequestConfigOverride, Room, room_info::RoomInfo},
     session_verification::SessionVerificationController,
 };
+#[cfg(not(target_family = "wasm"))]
+use crate::http_client::HttpClient;
 use crate::{
     ClientError,
     authentication::{
@@ -150,7 +156,7 @@ use crate::{
     },
     notification_settings::NotificationSettings,
     qr_code::{GrantLoginWithQrCodeHandler, LoginWithQrCodeHandler},
-    room::{RoomHistoryVisibility, RoomInfoListener, RoomSendQueueUpdate},
+    room::{RoomHistoryVisibility, RoomInfoListener, RoomRetentionPolicy, RoomSendQueueUpdate},
     room_directory_search::RoomDirectorySearch,
     room_preview::RoomPreview,
     ruma::{
@@ -164,7 +170,7 @@ use crate::{
     sync_v2::{SyncListenerV2, SyncResponseV2, SyncSettingsV2},
     task_handle::TaskHandle,
     utd::{UnableToDecryptDelegate, UtdHook},
-    utils::AsyncRuntimeDropped,
+    utils::{AsyncRuntimeDropped, u64_to_uint},
 };
 
 // SC start
@@ -404,6 +410,73 @@ impl From<request_openid_token::v3::Response> for OpenIdToken {
     }
 }
 
+/// The server's message retention policy configuration.
+///
+/// See
+/// [MSC1763](https://github.com/matrix-org/matrix-spec-proposals/pull/1763)
+/// for more info.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct RetentionConfiguration {
+    /// The server's default retention policy (`"*"`), if any.
+    pub default_policy: Option<RoomRetentionPolicy>,
+    /// Map between a room ID and the per-room override the server defines for
+    /// that room.
+    pub room_policies: HashMap<String, RoomRetentionPolicy>,
+    /// Limits to apply to policies defined by `m.room.retention` state events.
+    pub limits: RetentionLimits,
+}
+
+impl From<get_retention_configuration::msc1763::Response> for RetentionConfiguration {
+    fn from(value: get_retention_configuration::msc1763::Response) -> Self {
+        let mut default_policy = None;
+        let mut room_policies = HashMap::new();
+
+        for (room, policy) in value.policies {
+            match room {
+                RoomIdOrAllRooms::AllRooms => default_policy = Some(policy.into()),
+                RoomIdOrAllRooms::RoomId(room_id) => {
+                    room_policies.insert(room_id.to_string(), policy.into());
+                }
+            }
+        }
+
+        Self { default_policy, room_policies, limits: value.limits.into() }
+    }
+}
+
+/// Limits to apply to policies defined by `m.room.retention` state events.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct RetentionLimits {
+    /// Limits to apply to the minimum lifetime of `m.room.retention` policies.
+    pub min_lifetime: Option<RetentionLifetimeLimits>,
+    /// Limits to apply to the maximum lifetime of `m.room.retention` policies.
+    pub max_lifetime: Option<RetentionLifetimeLimits>,
+}
+
+impl From<get_retention_configuration::msc1763::RetentionLimits> for RetentionLimits {
+    fn from(value: get_retention_configuration::msc1763::RetentionLimits) -> Self {
+        Self {
+            min_lifetime: value.min_lifetime.map(Into::into),
+            max_lifetime: value.max_lifetime.map(Into::into),
+        }
+    }
+}
+
+/// Global limits for the per-room retention policy lifetimes.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct RetentionLifetimeLimits {
+    /// The minimum accepted value for this limit.
+    pub min: Option<Duration>,
+    /// The maximum accepted value for this limit.
+    pub max: Option<Duration>,
+}
+
+impl From<get_retention_configuration::msc1763::LifetimeLimits> for RetentionLifetimeLimits {
+    fn from(value: get_retention_configuration::msc1763::LifetimeLimits) -> Self {
+        Self { min: value.min(), max: value.max() }
+    }
+}
+
 struct ClientDelegateData {
     /// The delegate itself, that will receive the callbacks.
     delegate: Arc<dyn ClientDelegate>,
@@ -449,10 +522,16 @@ impl Client {
         let session_verification_controller: Arc<
             tokio::sync::RwLock<Option<SessionVerificationController>>,
         > = Default::default();
-        let controller = session_verification_controller.clone();
+        // The event handlers are owned by the SDK client, and the controller
+        // holds on to the SDK client too: they must only hold a weak
+        // reference to the controller, or the SDK client would never be
+        // dropped.
+        let controller = Arc::downgrade(&session_verification_controller);
         sdk_client.add_event_handler(
             move |event: ToDeviceKeyVerificationRequestEvent| async move {
-                if let Some(session_verification_controller) = &*controller.clone().read().await {
+                let Some(controller) = controller.upgrade() else { return };
+
+                if let Some(session_verification_controller) = &*controller.read().await {
                     session_verification_controller
                         .process_incoming_verification_request(
                             &event.sender,
@@ -463,10 +542,12 @@ impl Client {
             },
         );
 
-        let controller = session_verification_controller.clone();
+        let controller = Arc::downgrade(&session_verification_controller);
         sdk_client.add_event_handler(move |event: OriginalSyncRoomMessageEvent| async move {
+            let Some(controller) = controller.upgrade() else { return };
+
             if let MessageType::VerificationRequest(_) = &event.content.msgtype
-                && let Some(session_verification_controller) = &*controller.clone().read().await
+                && let Some(session_verification_controller) = &*controller.read().await
             {
                 session_verification_controller
                     .process_incoming_verification_request(&event.sender, event.event_id)
@@ -519,6 +600,22 @@ impl Client {
         }
 
         Ok(client)
+    }
+
+    #[cfg(feature = "experimental-prelude")]
+    /// get hold of the inner actual matrix client for reusing in other crates
+    pub fn cloned_inner(&self) -> MatrixClient {
+        self.inner.clone().deref().clone()
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[matrix_sdk_ffi_macros::export]
+impl Client {
+    /// The [`HttpClient`] used by this client, sharing its HTTP settings,
+    /// request config and concurrency limits.
+    pub fn http_client(&self) -> Arc<HttpClient> {
+        Arc::new(HttpClient { inner: self.inner.http_client().clone() })
     }
 }
 
@@ -637,9 +734,9 @@ impl Client {
     }
 
     /// Login using JWT This is an implementation of the custom_login
-    /// https://docs.rs/matrix-sdk/latest/matrix_sdk/matrix_auth/struct.MatrixAuth.html#method.login_custom
+    /// <https://docs.rs/matrix-sdk/latest/matrix_sdk/matrix_auth/struct.MatrixAuth.html#method.login_custom>
     /// For more information on logging in with JWT:
-    /// https://element-hq.github.io/synapse/latest/jwt.html
+    /// <https://element-hq.github.io/synapse/latest/jwt.html>
     pub async fn custom_login_with_jwt(
         &self,
         jwt: String,
@@ -723,8 +820,7 @@ impl Client {
     ///   by the spec as external providers all have their own way to handle the
     ///   hint. However, it should be noted that when providing a user ID as a
     ///   hint for MAS (with no upstream provider), then the format to use is
-    ///   defined by [MSC4198]:
-    ///   https://github.com/matrix-org/matrix-spec-proposals/pull/4198
+    ///   defined by [MSC4198].
     ///
     /// - `device_id` - The unique ID that will be associated with the session.
     ///   If not set, a random one will be generated. It can be an existing
@@ -737,6 +833,8 @@ impl Client {
     ///   and the device ID according to the
     ///   [specification](https://spec.matrix.org/v1.15/client-server-api/#allocated-scope-tokens)
     ///   are always requested.
+    ///
+    ///   [MSC4198]: https://github.com/matrix-org/matrix-spec-proposals/pull/4198
     pub async fn url_for_oauth(
         &self,
         oauth_configuration: &OAuthConfiguration,
@@ -1128,26 +1226,6 @@ impl Client {
             .await;
     }
 
-    /// Allows generic GET requests to be made through the SDK's internal HTTP
-    /// client. This is useful when the caller's native HTTP client wouldn't
-    /// have the same configuration (such as certificates, proxies, etc.) This
-    /// method returns the raw bytes of the response, so that any kind of
-    /// resource can be fetched including images, files, etc.
-    ///
-    /// Note: When an HTTP error occurs, the error response can be found in the
-    /// `ClientError::Generic`'s `details` field.
-    pub async fn get_url(&self, url: String) -> Result<Vec<u8>, ClientError> {
-        let response = self.inner.http_client().get(url).send().await?;
-        if response.status().is_success() {
-            Ok(response.bytes().await?.into())
-        } else {
-            Err(ClientError::Generic {
-                msg: response.status().to_string(),
-                details: response.text().await.ok(),
-            })
-        }
-    }
-
     /// Empty the server version and unstable features cache.
     ///
     /// Since the SDK caches the supported versions, it's possible to have a
@@ -1162,9 +1240,10 @@ impl Client {
     ///
     /// Some deployments must not emit any request to the well-known URI of
     /// their domain. When disabled, [`Client::tile_server`] returns `None`,
-    /// [`Client::well_known_rtc_transports`] returns an empty list, and
-    /// [`Client::discover_rtc_transports`] doesn't fall back to the well-known
-    /// `m.rtc_foci`, relying only on the MSC4143 discovery endpoint.
+    /// [`matrix_sdk::Client::well_known_rtc_transports`] returns an empty list,
+    /// and [`matrix_sdk::Client::discover_rtc_transports`] doesn't fall
+    /// back to the well-known `m.rtc_foci`, relying only on the MSC4143
+    /// discovery endpoint.
     pub fn disable_well_known_lookup(&self, disable: bool) {
         self.inner.disable_well_known_lookup(disable);
     }
@@ -1272,6 +1351,12 @@ impl Client {
         immediate: bool,
     ) -> Result<(), ClientError> {
         Ok(self.inner.set_presence(presence.into(), None, immediate).await?)
+    }
+
+    /// Fetch the presence of a user from the homeserver.
+    pub async fn fetch_presence(&self, user_id: String) -> Result<PresenceInfo, ClientError> {
+        let user_id = <&UserId>::try_from(user_id.as_str())?;
+        Ok(self.inner.fetch_presence(user_id).await?.into())
     }
 
     /// Sets the [ClientDelegate] which will inform about authentication errors.
@@ -1620,28 +1705,72 @@ impl Client {
             .await?)
     }
 
+    #[uniffi::method(default(animated = false))]
     pub async fn get_media_thumbnail(
         &self,
         media_source: Arc<MediaSource>,
         width: u64,
         height: u64,
+        animated: bool,
     ) -> Result<Vec<u8>, ClientError> {
         let source = (*media_source).clone().media_source;
 
-        debug!(?source, width, height, "requesting media thumbnail");
+        debug!(?source, width, height, animated, "requesting media thumbnail");
+
+        let mut settings = MediaThumbnailSettings::new(u64_to_uint(width), u64_to_uint(height));
+        settings.animated = animated;
+
         Ok(self
             .inner
             .media()
             .get_media_content(
-                &MediaRequestParameters {
-                    source,
-                    format: MediaFormat::Thumbnail(MediaThumbnailSettings::new(
-                        UInt::new(width).unwrap(),
-                        UInt::new(height).unwrap(),
-                    )),
-                },
+                &MediaRequestParameters { source, format: MediaFormat::Thumbnail(settings) },
                 true,
             )
+            .await?)
+    }
+
+    /// Get a media file's content from the cache only, without fetching it from
+    /// the network.
+    ///
+    /// Returns `None` if it isn't cached.
+    pub async fn get_cached_media_content(
+        &self,
+        media_source: Arc<MediaSource>,
+    ) -> Result<Option<Vec<u8>>, ClientError> {
+        let source = (*media_source).clone().media_source;
+
+        Ok(self
+            .inner
+            .media()
+            .get_cached_media_content(&MediaRequestParameters { source, format: MediaFormat::File })
+            .await?)
+    }
+
+    /// Get a media thumbnail from the cache only, without fetching it from the
+    /// network.
+    ///
+    /// Returns `None` if it isn't cached.
+    #[uniffi::method(default(animated = false))]
+    pub async fn get_cached_media_thumbnail(
+        &self,
+        media_source: Arc<MediaSource>,
+        width: u64,
+        height: u64,
+        animated: bool,
+    ) -> Result<Option<Vec<u8>>, ClientError> {
+        let source = (*media_source).clone().media_source;
+
+        let mut settings = MediaThumbnailSettings::new(u64_to_uint(width), u64_to_uint(height));
+        settings.animated = animated;
+
+        Ok(self
+            .inner
+            .media()
+            .get_cached_media_content(&MediaRequestParameters {
+                source,
+                format: MediaFormat::Thumbnail(settings),
+            })
             .await?)
     }
 
@@ -1783,7 +1912,7 @@ impl Client {
     /// all events in a room including those inside threads.
     ///
     /// This is useful to mitigate backend led wrong iOS app badges and work
-    /// around https://github.com/element-hq/element-x-ios/issues/3151
+    /// around <https://github.com/element-hq/element-x-ios/issues/3151>
     pub async fn mark_all_rooms_as_read(&self) -> Result<(), ClientError> {
         use matrix_sdk::room::Receipts;
         use matrix_sdk_base::RoomStateFilter;
@@ -2019,6 +2148,12 @@ impl Client {
     pub async fn unignore_user(&self, user_id: String) -> Result<(), ClientError> {
         let user_id = UserId::parse(user_id)?;
         self.inner.account().unignore_user(&user_id).await?;
+        Ok(())
+    }
+
+    pub async fn report_user(&self, user_id: String, reason: String) -> Result<(), ClientError> {
+        let user_id = UserId::parse(user_id)?;
+        self.inner.report_user(&user_id, reason).await?;
         Ok(())
     }
 
@@ -2342,13 +2477,21 @@ impl Client {
         Ok(report_room::v3::Request::PATH_BUILDER.is_supported(&supported_versions))
     }
 
+    /// Checks if the server supports the report user API.
+    pub async fn is_report_user_api_supported(&self) -> Result<bool, ClientError> {
+        use ruma::api::{Metadata, client::reporting::report_user};
+
+        let supported_versions = self.inner.supported_versions().await?;
+        Ok(report_user::v3::Request::PATH_BUILDER.is_supported(&supported_versions))
+    }
+
     /// Checks if the server supports the LiveKit RTC focus for placing calls.
     ///
     /// Transports are discovered through the authenticated
     /// `GET /_matrix/client/v1/rtc/transports` endpoint (MSC4143). If the
     /// homeserver doesn't implement it, the well-known `m.rtc_foci` are used as
     /// a fallback, unless well-known discovery was disabled with
-    /// [`ClientBuilder::disable_well_known_lookup`] or
+    /// [`crate::ClientBuilder::disable_well_known_lookup`] or
     /// [`Client::disable_well_known_lookup`].
     ///
     /// Both the `m.livekit` and the legacy `livekit` transport types count as
@@ -2367,8 +2510,8 @@ impl Client {
     /// `GET /_matrix/client/v1/rtc/transports` endpoint (MSC4143). If the
     /// homeserver doesn't implement that endpoint, this falls back to the
     /// `m.rtc_foci` field of the well-known, unless well-known discovery was
-    /// disabled with [`ClientBuilder::disable_well_known_lookup`] or
-    /// [`Client::disable_well_known_lookup`].
+    /// disabled with [`crate::ClientBuilder::disable_well_known_lookup`] or
+    /// [`crate::Client::disable_well_known_lookup`].
     ///
     /// Returns `None` if neither source could provide transports, which is kept
     /// distinct from an empty list, i.e. a homeserver that advertises no
@@ -2603,6 +2746,45 @@ impl Client {
         &self,
     ) -> Result<Option<MediaPreviewConfig>, ClientError> {
         Ok(self.inner.account().fetch_media_preview_config_event_content().await?.map(Into::into))
+    }
+
+    /// Fetch the server's message retention policy configuration.
+    ///
+    /// Returns the server-level retention policy limits and any per-room
+    /// overrides defined by the server, or `None` if the homeserver doesn't
+    /// implement the endpoint.
+    ///
+    /// This always makes a request to the homeserver. On success, the
+    /// response is stored in the client's cache and persisted in the state
+    /// store, so it can be read with [`Client::retention_configuration`],
+    /// even after a restart without connectivity.
+    ///
+    /// See
+    /// [MSC1763](https://github.com/matrix-org/matrix-spec-proposals/pull/1763)
+    /// for more info.
+    pub async fn fetch_retention_configuration(
+        &self,
+    ) -> Result<Option<RetentionConfiguration>, ClientError> {
+        Ok(self.inner.fetch_retention_configuration().await?.map(Into::into))
+    }
+
+    /// Get the server's message retention policy configuration, from the cache
+    /// if possible.
+    ///
+    /// If the cached value is missing or older than 6 hours, it is re-fetched
+    /// from the homeserver with [`Client::fetch_retention_configuration`]. If
+    /// that request fails (e.g. because there is no connectivity) and a stale
+    /// value is cached, the stale value is returned instead. The only
+    /// exception is when the homeserver doesn't implement the endpoint, in
+    /// which case `None` is always returned.
+    ///
+    /// See
+    /// [MSC1763](https://github.com/matrix-org/matrix-spec-proposals/pull/1763)
+    /// for more info.
+    pub async fn retention_configuration(
+        &self,
+    ) -> Result<Option<RetentionConfiguration>, ClientError> {
+        Ok(self.inner.retention_configuration().await?.map(Into::into))
     }
 
     /// Gets the `max_upload_size` value from the homeserver, which controls the
@@ -3064,6 +3246,10 @@ async fn notification_handler(
         is_direct,
         is_space: room.is_space(),
         is_dm: room.compute_is_dm().await.ok().unwrap_or_default(),
+        can_send_message: room.power_levels_or_default().await.user_can_send_message(
+            room.own_user_id(),
+            ruma::events::MessageLikeEventType::RoomMessage,
+        ),
     };
 
     listener.on_notification(
@@ -3181,6 +3367,31 @@ impl From<search_users::v3::Response> for SearchUsersResults {
     fn from(value: search_users::v3::Response) -> Self {
         let results: Vec<UserProfile> = value.results.iter().map(UserProfile::from).collect();
         SearchUsersResults { results, limited: value.limited }
+    }
+}
+
+/// A user's presence, as reported by the homeserver.
+#[derive(uniffi::Record)]
+pub struct PresenceInfo {
+    pub presence: PresenceState,
+    /// The user's status message, if they set one.
+    pub status_msg: Option<String>,
+    /// Whether the user is currently active.
+    pub currently_active: Option<bool>,
+    /// How long ago, in milliseconds, the user last performed an action.
+    pub last_active_ago_ms: Option<u64>,
+}
+
+impl From<get_presence::v3::Response> for PresenceInfo {
+    fn from(response: get_presence::v3::Response) -> Self {
+        Self {
+            presence: response.presence.into(),
+            status_msg: response.status_msg,
+            currently_active: response.currently_active,
+            last_active_ago_ms: response
+                .last_active_ago
+                .map(|ago| ago.as_millis().try_into().unwrap_or(u64::MAX)),
+        }
     }
 }
 
@@ -3809,14 +4020,16 @@ impl MediaFileHandle {
 #[derive(Clone, uniffi::Enum)]
 pub enum SlidingSyncVersion {
     None,
-    Native,
+    Unstable,
+    Stable,
 }
 
 impl From<SdkSlidingSyncVersion> for SlidingSyncVersion {
     fn from(value: SdkSlidingSyncVersion) -> Self {
         match value {
             SdkSlidingSyncVersion::None => Self::None,
-            SdkSlidingSyncVersion::Native => Self::Native,
+            SdkSlidingSyncVersion::Unstable => Self::Unstable,
+            SdkSlidingSyncVersion::Stable => Self::Stable,
         }
     }
 }
@@ -3827,7 +4040,8 @@ impl TryFrom<SlidingSyncVersion> for SdkSlidingSyncVersion {
     fn try_from(value: SlidingSyncVersion) -> Result<Self, Self::Error> {
         Ok(match value {
             SlidingSyncVersion::None => Self::None,
-            SlidingSyncVersion::Native => Self::Native,
+            SlidingSyncVersion::Unstable => Self::Unstable,
+            SlidingSyncVersion::Stable => Self::Stable,
         })
     }
 }
@@ -4014,18 +4228,26 @@ impl TryFrom<RumaAllowRule> for AllowRule {
 /// Information about a MatrixRTC transport advertised by the homeserver.
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum RtcTransport {
-    /// A LiveKit RTC transport.
-    ///
-    /// This covers both the `m.livekit` transport type and the legacy `livekit`
-    /// type used by implementations of earlier versions of MSC4195.
+    /// A LiveKit RTC transport with the `m.livekit` type, as defined in the
+    /// merged state of MSC4195.
     LiveKit {
         /// The WebSocket URL of the LiveKit SFU.
-        url: Option<String>,
+        url: String,
 
         /// The URL of the LiveKit JWT service.
         ///
         /// Deprecated in favor of `url`. Should only be used when backwards
-        /// compatibility with older versions of MSC4195 is required
+        /// compatibility with older versions of MSC4195 is required.
+        service_url: Option<String>,
+    },
+
+    /// A LiveKit RTC transport with the legacy `livekit` type, used by
+    /// implementations of earlier versions of MSC4195.
+    LegacyLiveKit {
+        /// The WebSocket URL of the LiveKit SFU.
+        url: Option<String>,
+
+        /// The URL of the LiveKit JWT service.
         service_url: Option<String>,
     },
 
@@ -4048,10 +4270,10 @@ impl From<&RumaRtcTransport> for RtcTransport {
     fn from(value: &RumaRtcTransport) -> Self {
         match value {
             RumaRtcTransport::LiveKit(info) => {
-                Self::LiveKit { url: Some(info.url.clone()), service_url: info.service_url.clone() }
+                Self::LiveKit { url: info.url.clone(), service_url: info.service_url.clone() }
             }
             RumaRtcTransport::LegacyLiveKit(info) => {
-                Self::LiveKit { url: info.url.clone(), service_url: info.service_url.clone() }
+                Self::LegacyLiveKit { url: info.url.clone(), service_url: info.service_url.clone() }
             }
             _ => Self::Custom {
                 transport_type: value.transport_type().to_owned(),
@@ -4334,6 +4556,38 @@ mod tests {
             .expect("Client::drop panicked on a non-tokio thread");
     }
 
+    /// The event handlers registered by `Client::new` must not keep the
+    /// session verification controller alive: the controller holds the SDK
+    /// client, which owns the event handlers, so that would be a reference
+    /// cycle, and the SDK client would never be dropped.
+    #[tokio::test]
+    async fn test_event_handlers_dont_keep_the_session_verification_controller_alive() {
+        use std::sync::Arc;
+
+        use matrix_sdk::{Client, config::RequestConfig};
+        use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
+
+        let sdk_client = Client::builder()
+            .homeserver_url("https://example.com")
+            .request_config(RequestConfig::new().disable_retry())
+            .cross_process_store_config(CrossProcessLockConfig::SingleProcess)
+            .build()
+            .await
+            .unwrap();
+
+        let ffi_client = super::Client::new(sdk_client.clone(), None, None, None).await.unwrap();
+        let controller_cache = Arc::downgrade(&ffi_client.session_verification_controller);
+
+        drop(ffi_client);
+
+        // The SDK client is still alive, and so are its event handlers, but
+        // they don't keep the controller cache alive anymore.
+        assert!(
+            controller_cache.upgrade().is_none(),
+            "the event handlers should only hold a weak reference to the controller"
+        );
+    }
+
     #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn test_clear_caches_deletes_the_store_files() {
@@ -4457,19 +4711,29 @@ mod tests {
         transport.service_url = Some("https://livekit-jwt.example.com".to_owned());
         let livekit = RumaRtcTransport::LiveKit(transport);
         assert_let!(RtcTransport::LiveKit { url, service_url } = RtcTransport::from(&livekit));
-        assert_eq!(url.as_deref(), Some("wss://livekit.example.com"));
+        assert_eq!(url, "wss://livekit.example.com");
         assert_eq!(service_url.as_deref(), Some("https://livekit-jwt.example.com"));
 
-        // The legacy `livekit` transport type is also exposed as LiveKit.
+        // The legacy `livekit` transport type keeps its own variant.
         let legacy_livekit =
             RumaRtcTransport::LegacyLiveKit(LegacyLiveKitRtcTransport::with_service_url(
                 "https://livekit-jwt.example.com".to_owned(),
             ));
         assert_let!(
-            RtcTransport::LiveKit { url, service_url } = RtcTransport::from(&legacy_livekit)
+            RtcTransport::LegacyLiveKit { url, service_url } = RtcTransport::from(&legacy_livekit)
         );
         assert_eq!(url, None);
         assert_eq!(service_url.as_deref(), Some("https://livekit-jwt.example.com"));
+
+        // A legacy `livekit` transport naming only its SFU url is still legacy.
+        let legacy_livekit = RumaRtcTransport::LegacyLiveKit(LegacyLiveKitRtcTransport::new(
+            "wss://livekit.example.com".to_owned(),
+        ));
+        assert_let!(
+            RtcTransport::LegacyLiveKit { url, service_url } = RtcTransport::from(&legacy_livekit)
+        );
+        assert_eq!(url.as_deref(), Some("wss://livekit.example.com"));
+        assert_eq!(service_url, None);
 
         let custom = RumaRtcTransport::new(
             "com.example.custom",
@@ -4479,5 +4743,80 @@ mod tests {
         assert_let!(RtcTransport::Custom { transport_type, data } = RtcTransport::from(&custom));
         assert_eq!(transport_type, "com.example.custom");
         assert_eq!(data, r#"{"endpoint":"https://example.com"}"#);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    async fn ffi_client_with_version(
+        server: &matrix_sdk::test_utils::mocks::MatrixMockServer,
+        version: ruma::api::MatrixVersion,
+    ) -> super::Client {
+        use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
+
+        let sdk_client = server
+            .client_builder()
+            .server_versions(vec![version])
+            .on_builder(|builder| {
+                builder.cross_process_store_config(CrossProcessLockConfig::SingleProcess)
+            })
+            .build()
+            .await;
+
+        super::Client::new(sdk_client, None, None, None).await.unwrap()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_is_report_user_api_supported_before_matrix_1_14() {
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use ruma::api::MatrixVersion;
+        use strass::assert_let;
+
+        let server = MatrixMockServer::new().await;
+        let client = ffi_client_with_version(&server, MatrixVersion::V1_13).await;
+
+        assert_let!(Ok(supported) = client.is_report_user_api_supported().await);
+        assert!(!supported);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_is_report_user_api_supported_from_matrix_1_14() {
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use ruma::api::MatrixVersion;
+        use strass::assert_let;
+
+        let server = MatrixMockServer::new().await;
+        let client = ffi_client_with_version(&server, MatrixVersion::V1_14).await;
+
+        assert_let!(Ok(supported) = client.is_report_user_api_supported().await);
+        assert!(supported);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_report_user() {
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use ruma::api::MatrixVersion;
+
+        let server = MatrixMockServer::new().await;
+        let client = ffi_client_with_version(&server, MatrixVersion::V1_14).await;
+
+        server.mock_report_user().with_reason("spam").ok().expect(1).mount().await;
+
+        client.report_user("@spammer:example.org".to_owned(), "spam".to_owned()).await.unwrap();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_report_user_with_invalid_user_id() {
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use ruma::api::MatrixVersion;
+
+        let server = MatrixMockServer::new().await;
+        let client = ffi_client_with_version(&server, MatrixVersion::V1_14).await;
+
+        server.mock_report_user().ok().expect(0).mount().await;
+
+        assert!(client.report_user("not a user id".to_owned(), String::new()).await.is_err());
     }
 }

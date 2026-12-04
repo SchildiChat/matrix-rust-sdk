@@ -21,6 +21,7 @@
 
 pub mod backups;
 mod ciphers;
+#[cfg(feature = "unstable-msc3814")]
 pub mod dehydrated_devices;
 mod error;
 mod file_encryption;
@@ -101,7 +102,7 @@ pub use identities::{
 };
 pub use machine::{
     BootstrapCrossSigningError, CrossSigningBootstrapRequests, EncryptionSyncChanges, OlmMachine,
-    OlmMachineBuilder,
+    OlmMachineBuilder, UncommittedCrossSigningReset,
 };
 use matrix_sdk_common::deserialized_responses::{DecryptedRoomEvent, UnableToDecryptInfo};
 #[cfg(feature = "qrcode")]
