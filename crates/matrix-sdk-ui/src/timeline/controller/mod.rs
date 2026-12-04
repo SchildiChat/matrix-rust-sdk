@@ -554,11 +554,6 @@ impl<P: RoomDataProvider> TimelineController<P> {
         self.state.read().await.items.clone_items()
     }
 
-    /// SC
-    pub(super) async fn fully_read_event_id(&self) -> Option<OwnedEventId> {
-        self.state.read().await.meta.fully_read_event.clone()
-    }
-
     /// SC: Resolve a loaded but possibly hidden event to a rendered one.
     pub(super) async fn resolve_event_to_rendered(
         &self,

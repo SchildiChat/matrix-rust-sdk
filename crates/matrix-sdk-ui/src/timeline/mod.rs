@@ -1043,11 +1043,6 @@ impl Timeline {
         Ok(true)
     }
 
-    /// SC: get fully_read marker ID
-    pub async fn fully_read_event_id(&self) -> Option<OwnedEventId> {
-        self.controller.fully_read_event_id().await
-    }
-
     /// SC: Same as send_single_receipt(), but without the should_send_receipt()-check
     pub async fn force_send_single_receipt(
         &self,

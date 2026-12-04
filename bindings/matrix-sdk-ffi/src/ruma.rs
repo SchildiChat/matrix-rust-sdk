@@ -91,7 +91,6 @@ use tracing::info;
 
 // SC start
 use ruma::OwnedMxcUri;
-use ruma::events::sticker::StickerEventContent as RumaStickerEventContent;
 // SC end
 
 use crate::{
@@ -375,32 +374,6 @@ pub fn message_event_content_from_plaintext_as_emote(
 #[matrix_sdk_ffi_macros::export]
 pub fn markdown_to_html(markdown: String) -> Option<String> {
     RumaFormattedBody::markdown(&markdown).map(|formatted| formatted.body)
-}
-
-// SC
-#[matrix_sdk_ffi_macros::export]
-pub fn sticker_event_content_new(
-    url: String,
-    body: String,
-    info: Option<String>,
-) -> Result<Arc<StickerEventContent>, ClientError> {
-    let url = OwnedMxcUri::from(url);
-    url.validate().map_err(ClientError::from_err)?;
-
-    let info = info
-        .map(|info| serde_json::from_str::<RumaImageInfo>(&info))
-        .transpose()?
-        .unwrap_or_else(RumaImageInfo::new);
-
-    Ok(Arc::new(StickerEventContent {
-        content: RumaStickerEventContent::new(body, info, url),
-    }))
-}
-
-// SC
-#[derive(Clone, uniffi::Object)]
-pub struct StickerEventContent {
-    pub(crate) content: RumaStickerEventContent,
 }
 
 #[derive(Clone, uniffi::Object)]

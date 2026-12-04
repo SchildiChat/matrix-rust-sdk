@@ -169,8 +169,6 @@ pub async fn update_any_room(
 
     let notification_count = room_response.unread_notifications.clone().into();
     room_info.update_notification_count(notification_count);
-    let unread_count = room_response.unread_count.map(|x| x.try_into().ok()).unwrap_or_default();
-    room_info.update_unread_count(unread_count);
 
     let ambiguity_changes = ambiguity_cache.changes.remove(room_id).unwrap_or_default();
     let avatar_changes = avatar_cache.remove_changes(room_id);
@@ -191,7 +189,7 @@ pub async fn update_any_room(
                     room_account_data.cloned().unwrap_or_default(),
                     ephemeral,
                     notification_count,
-                    unread_count,
+                    None, // SC: unread_count, slowly giving up on that coming down sliding sync
                     ambiguity_changes,
                     avatar_changes,
                 )),

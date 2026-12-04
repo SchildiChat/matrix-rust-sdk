@@ -77,7 +77,6 @@ use crate::{
 };
 
 // SC start
-use crate::ruma::StickerEventContent;
 use ruma::UserId;
 // SC end
 
@@ -428,11 +427,6 @@ impl Timeline {
         Ok(())
     }
 
-    /// SC: get fully_read marker event ID
-    pub async fn fully_read_event_id(&self) -> Option<String> {
-        self.inner.fully_read_event_id().await.map(Into::into)
-    }
-
     /// SC: get latest read receipt by user
     pub async fn latest_user_read_receipt_event_id(&self, user_id: String) -> Option<String> {
         let user_id = UserId::parse(user_id).ok()?;
@@ -555,31 +549,17 @@ impl Timeline {
     }
 
     /// SC
-    pub async fn send_sticker(
-        self: Arc<Self>,
-        content: Arc<StickerEventContent>,
-    ) -> Result<Arc<SendHandle>, ClientError> {
-        match self
-            .inner
-            .send(AnyMessageLikeEventContent::Sticker(content.content.clone()))
-            .await
-        {
-            Ok(handle) => Ok(Arc::new(SendHandle::new(handle))),
-            Err(err) => {
-                error!("error when sending a sticker: {err}");
-                Err(err.into())
-            }
-        }
-    }
-
-    /// SC
     pub async fn send_sticker_reply(
         self: Arc<Self>,
-        content: Arc<StickerEventContent>,
+        body: String,
+        url: String,
+        info: Option<ImageInfo>,
         event_id: String,
     ) -> Result<Arc<SendHandle>, ClientError> {
         let event_id = EventId::parse(event_id).map_err(|_| RoomError::InvalidRepliedToEventId)?;
-        match self.inner.send_sticker_reply(content.content.clone(), event_id).await {
+        let info = info.map(Into::into).unwrap_or_default();
+        let content = StickerEventContent::new(body, info, url.into());
+        match self.inner.send_sticker_reply(content.clone(), event_id).await {
             Ok(handle) => Ok(Arc::new(SendHandle::new(handle))),
             Err(err) => {
                 error!("error when sending a sticker reply: {err}");
