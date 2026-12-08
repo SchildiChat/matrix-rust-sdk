@@ -89,10 +89,6 @@ use ruma::{
 };
 use tracing::info;
 
-// SC start
-use ruma::OwnedMxcUri;
-// SC end
-
 use crate::{
     error::{ClientError, MediaInfoError},
     helpers::unwrap_or_clone_arc,
