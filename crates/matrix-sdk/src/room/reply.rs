@@ -112,8 +112,9 @@ async fn make_reply_event<S: EventSource>(
     let event = raw_event.deserialize().map_err(|_| ReplyError::Deserialization)?;
 
     let relation = as_variant!(&event, AnySyncTimelineEvent::MessageLike)
-        .ok_or(ReplyError::StateEvent)?
-        .original_content()
+        .and_then(|event| event.original_content()) // SC: don't fail replies on state events
+        //.ok_or(ReplyError::StateEvent)?
+        //.original_content()
         .and_then(|content| content.relation());
     let thread =
         relation.as_ref().and_then(|relation| as_variant!(relation, EncryptedRelation::Thread));
