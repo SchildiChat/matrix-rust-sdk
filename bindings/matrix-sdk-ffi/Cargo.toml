@@ -89,6 +89,7 @@ ruma = { workspace = true, features = [
     "unstable-msc3488",
     "compat-unset-avatar",
     "unstable-msc3245-v1-compat",
+    "unstable-msc4095", # SC: bundled url previews
     "unstable-msc4278",
     "unstable-msc3230",
     # Audio event type

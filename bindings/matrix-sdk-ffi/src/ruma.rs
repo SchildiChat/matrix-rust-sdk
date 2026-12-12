@@ -97,6 +97,11 @@ use crate::{
     utils::u64_to_uint,
 };
 
+// SC start
+mod sc_url_preview;
+pub use sc_url_preview::UrlPreview;
+// SC end
+
 #[derive(uniffi::Enum)]
 pub enum AuthData {
     /// Password-based authentication (`m.login.password`).
@@ -598,6 +603,7 @@ impl TryFrom<RumaMessageType> for MessageType {
                 content: TextMessageContent {
                     body: c.body.clone(),
                     formatted: c.formatted.as_ref().map(Into::into),
+                    url_previews: c.url_previews.map(|previews| previews.into_iter().map(Into::into).collect()), // SC
                 },
             },
             RumaMessageType::Location(c) => {
@@ -1088,6 +1094,7 @@ pub struct NoticeMessageContent {
 pub struct TextMessageContent {
     pub body: String,
     pub formatted: Option<FormattedBody>,
+    pub url_previews: Option<Vec<UrlPreview>>, // SC
 }
 
 #[derive(Clone, uniffi::Record)]
