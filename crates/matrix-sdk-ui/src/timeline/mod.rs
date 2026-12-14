@@ -1056,8 +1056,8 @@ impl Timeline {
         } else {
             self.room().send_single_receipt(receipt_type.clone(), thread.clone(), event_id.clone()).await?;
         }
-        // Optimistically update local unreads for unthreaded read receipts
-        if thread == ReceiptThread::Unthreaded
+        // Optimistically update local unreads for unthreaded and main timeline read receipts
+        if matches!(thread, ReceiptThread::Unthreaded | ReceiptThread::Main)
             && matches!(receipt_type, ReceiptType::Read | ReceiptType::ReadPrivate)
             && let Some(event_cache) = self.room().client().event_cache()
             && let Ok((room_event_cache, _drop_handles)) =
