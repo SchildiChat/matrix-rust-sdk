@@ -1063,7 +1063,9 @@ impl Timeline {
             && let Ok((room_event_cache, _drop_handles)) =
                 event_cache.room(self.room().room_id()).await
         {
-            let _ = room_event_cache.update_unreads_with_local_receipt(event_id).await;
+            let _ = room_event_cache
+                .update_unreads_with_local_receipt(event_id, thread == ReceiptThread::Unthreaded)
+                .await;
         }
         Ok(true)
     }

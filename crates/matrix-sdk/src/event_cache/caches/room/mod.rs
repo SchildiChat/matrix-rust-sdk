@@ -266,9 +266,13 @@ impl RoomEventCache {
     }
 
     /// SC: Optimistically update unread counts after successfully sending an
-    /// unthreaded read receipt.
-    pub async fn update_unreads_with_local_receipt(&self, event_id: OwnedEventId) -> Result<()> {
-        self.inner.state.write().await?.update_unreads_with_local_receipt(event_id).await
+    /// unthreaded or main timeline read receipt.
+    pub async fn update_unreads_with_local_receipt(
+        &self,
+        event_id: OwnedEventId,
+        is_unthreaded: bool,
+    ) -> Result<()> {
+        self.inner.state.write().await?.update_unreads_with_local_receipt(event_id, is_unthreaded).await
     }
 
     /// Return a reference to the state.

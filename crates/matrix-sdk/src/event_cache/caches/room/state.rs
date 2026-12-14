@@ -65,7 +65,7 @@ use super::{
 use crate::event_cache::redecryptor;
 use crate::{event_cache::caches::room::LinkedChunkUpdateSender, room::WeakRoom};
 
-use super::super::read_receipts::sc_backfill_incomplete_unread_count; // SC
+use super::super::read_receipts::{EventFilter, sc_backfill_incomplete_unread_count}; // SC
 
 pub struct RoomEventCacheState {
     /// Whether thread support has been enabled for the event cache.
@@ -767,11 +767,12 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         Ok(())
     }
 
-    /// SC: Optimistically apply a locally-sent unthreaded read receipt to the
-    /// current room info and recompute client-side unread counts from it.
+    /// SC: Recompute client-side unread counts after sending an unthreaded or
+    /// main timeline read receipt.
     pub async fn update_unreads_with_local_receipt(
         &mut self,
         event_id: OwnedEventId,
+        is_unthreaded: bool,
     ) -> Result<(), EventCacheError> {
         let Some(room) = self.state.weak_room.get() else {
             debug!(%event_id, "can't update local read receipt: client's closing");
@@ -780,12 +781,26 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
 
         let user_id = &self.state.own_user_id;
 
+        let client = room.client();
+        let event_filter = RoomReadReceiptEventFilter::new(&self.state, client.state_store());
+
+        // An unthreaded receipt can target a reply excluded from main timeline counts.
+        let event_id = if is_unthreaded && self.state.enabled_thread_support {
+            let Some(target) = self.state.room_linked_chunk.revents()
+                .skip_while(|(_, event)| event.event_id() != Some(event_id.as_ref()))
+                .filter(|(_, event)| event_filter.filter(event))
+                .find_map(|(_, event)| event.event_id())
+            else {
+                return Ok(());
+            };
+            target.to_owned()
+        } else {
+            event_id
+        };
+
         let prev_read_receipts = room.read_receipts().clone();
         let mut read_receipts = prev_read_receipts.clone();
         read_receipts.latest_active = Some(matrix_sdk_base::read_receipts::LatestReadReceipt { event_id });
-
-        let client = room.client();
-        let event_filter = RoomReadReceiptEventFilter::new(&self.state, client.state_store());
 
         compute_unread_counts(
             user_id,
