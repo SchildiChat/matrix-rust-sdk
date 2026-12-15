@@ -26,6 +26,10 @@ pub struct UrlPreviewImage {
     pub mimetype: Option<String>,
 }
 
+pub(super) fn map_url_previews(previews: Option<Vec<RumaUrlPreview>>) -> Option<Vec<UrlPreview>> {
+    previews.map(|previews| previews.into_iter().map(Into::into).collect())
+}
+
 impl From<RumaUrlPreview> for UrlPreview {
     fn from(preview: RumaUrlPreview) -> Self {
         Self {

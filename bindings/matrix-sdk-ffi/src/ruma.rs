@@ -585,6 +585,7 @@ impl TryFrom<RumaMessageType> for MessageType {
                 content: EmoteMessageContent {
                     body: c.body.clone(),
                     formatted: c.formatted.as_ref().map(Into::into),
+                    url_previews: sc_url_preview::map_url_previews(c.url_previews), // SC
                 },
             },
             RumaMessageType::Image(c) => MessageType::Image { content: c.try_into()? },
@@ -597,13 +598,14 @@ impl TryFrom<RumaMessageType> for MessageType {
                 content: NoticeMessageContent {
                     body: c.body.clone(),
                     formatted: c.formatted.as_ref().map(Into::into),
+                    url_previews: sc_url_preview::map_url_previews(c.url_previews), // SC
                 },
             },
             RumaMessageType::Text(c) => MessageType::Text {
                 content: TextMessageContent {
                     body: c.body.clone(),
                     formatted: c.formatted.as_ref().map(Into::into),
-                    url_previews: c.url_previews.map(|previews| previews.into_iter().map(Into::into).collect()), // SC
+                    url_previews: sc_url_preview::map_url_previews(c.url_previews), // SC
                 },
             },
             RumaMessageType::Location(c) => {
@@ -680,6 +682,8 @@ impl From<RtcCallIntent> for RumaCallIntent {
 pub struct EmoteMessageContent {
     pub body: String,
     pub formatted: Option<FormattedBody>,
+    #[uniffi(default = None)]
+    pub url_previews: Option<Vec<UrlPreview>>, // SC
 }
 
 #[derive(Clone, uniffi::Record)]
@@ -690,6 +694,8 @@ pub struct ImageMessageContent {
     pub formatted_caption: Option<FormattedBody>,
     pub source: Arc<MediaSource>,
     pub info: Option<ImageInfo>,
+    #[uniffi(default = None)]
+    pub url_previews: Option<Vec<UrlPreview>>, // SC
 }
 
 impl From<ImageMessageContent> for RumaImageMessageEventContent {
@@ -713,6 +719,7 @@ impl TryFrom<RumaImageMessageEventContent> for ImageMessageContent {
             formatted_caption: value.formatted_caption().map(Into::into),
             source: Arc::new(value.source.try_into()?),
             info: value.info.as_deref().map(TryInto::try_into).transpose()?,
+            url_previews: sc_url_preview::map_url_previews(value.url_previews), // SC
         })
     }
 }
@@ -727,6 +734,8 @@ pub struct AudioMessageContent {
     pub info: Option<AudioInfo>,
     pub audio: Option<UnstableAudioDetailsContent>,
     pub voice: Option<UnstableVoiceContent>,
+    #[uniffi(default = None)]
+    pub url_previews: Option<Vec<UrlPreview>>, // SC
 }
 
 impl From<AudioMessageContent> for RumaAudioMessageEventContent {
@@ -754,6 +763,7 @@ impl TryFrom<RumaAudioMessageEventContent> for AudioMessageContent {
             info: value.info.as_deref().map(Into::into),
             audio: value.audio.map(Into::into),
             voice: value.voice.map(Into::into),
+            url_previews: sc_url_preview::map_url_previews(value.url_previews), // SC
         })
     }
 }
@@ -773,6 +783,8 @@ pub struct VideoMessageContent {
     #[cfg(feature = "unstable-msc4546")]
     #[uniffi(default = false)]
     pub circle: bool,
+    #[uniffi(default = None)]
+    pub url_previews: Option<Vec<UrlPreview>>, // SC
 }
 
 impl From<VideoMessageContent> for RumaVideoMessageEventContent {
@@ -802,6 +814,7 @@ impl TryFrom<RumaVideoMessageEventContent> for VideoMessageContent {
             info: value.info.as_deref().map(TryInto::try_into).transpose()?,
             #[cfg(feature = "unstable-msc4546")]
             circle: value.circle,
+            url_previews: sc_url_preview::map_url_previews(value.url_previews), // SC
         })
     }
 }
@@ -814,6 +827,8 @@ pub struct FileMessageContent {
     pub formatted_caption: Option<FormattedBody>,
     pub source: Arc<MediaSource>,
     pub info: Option<FileInfo>,
+    #[uniffi(default = None)]
+    pub url_previews: Option<Vec<UrlPreview>>, // SC
 }
 
 impl From<FileMessageContent> for RumaFileMessageEventContent {
@@ -837,6 +852,7 @@ impl TryFrom<RumaFileMessageEventContent> for FileMessageContent {
             formatted_caption: value.formatted_caption().map(Into::into),
             source: Arc::new(value.source.try_into()?),
             info: value.info.as_deref().map(TryInto::try_into).transpose()?,
+            url_previews: sc_url_preview::map_url_previews(value.url_previews), // SC
         })
     }
 }
@@ -1088,6 +1104,8 @@ impl From<ThumbnailInfo> for RumaThumbnailInfo {
 pub struct NoticeMessageContent {
     pub body: String,
     pub formatted: Option<FormattedBody>,
+    #[uniffi(default = None)]
+    pub url_previews: Option<Vec<UrlPreview>>, // SC
 }
 
 #[derive(Clone, uniffi::Record)]
