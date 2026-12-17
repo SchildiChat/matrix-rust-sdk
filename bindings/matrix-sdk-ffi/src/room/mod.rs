@@ -52,6 +52,7 @@ use ruma::{
 };
 use serde::Deserialize;
 use serde_json::value::RawValue as RawJsonValue;
+use tokio::sync::broadcast::error::RecvError;
 use tracing::{error, warn};
 
 // SC
@@ -653,6 +654,43 @@ impl Room {
                 match snapshot {
                     Ok(events) => listener.on_update(to_state_events(events)),
                     Err(error) => error!("Failed to read the room state: {error}"),
+                }
+            }
+        })))
+    }
+
+    /// Subscribe to the updates of this room's members.
+    ///
+    /// The listener is called whenever something happened that may change the
+    /// members returned by [`Room::members_no_sync`]:
+    ///
+    /// - an `m.room.member` state event is received in a sync response,
+    /// - an `m.room.power_levels` state event is received in a sync response,
+    ///   as it changes the members' power levels and roles,
+    /// - the global profile of one of the members changes,
+    /// - the whole list of members is reloaded from the homeserver.
+    ///
+    /// The listener carries no payload: the members should be reloaded with
+    /// [`Room::members_no_sync`] when it is called. A reload may find that
+    /// nothing changed.
+    ///
+    /// This is a simple substitution for the lack of a reactive room members
+    /// API.
+    ///
+    /// Use the returned [`TaskHandle`] to cancel the subscription.
+    pub fn subscribe_to_members_updates(
+        self: Arc<Self>,
+        listener: Box<dyn RoomMembersUpdatesListener>,
+    ) -> Arc<TaskHandle> {
+        let mut updates = self.inner.room_member_updates_sender.subscribe();
+
+        Arc::new(TaskHandle::new(get_runtime_handle().spawn(async move {
+            loop {
+                match updates.recv().await {
+                    Ok(_) => listener.on_update(),
+                    // Missed updates may have changed the members too.
+                    Err(RecvError::Lagged(_)) => listener.on_update(),
+                    Err(RecvError::Closed) => break,
                 }
             }
         })))
@@ -1780,6 +1818,13 @@ fn to_state_events(raw_events: Vec<RawAnySyncOrStrippedState>) -> Vec<RoomStateE
 #[matrix_sdk_ffi_macros::export(callback_interface)]
 pub trait RoomStateEventsListener: SyncOutsideWasm + SendOutsideWasm {
     fn on_update(&self, events: Vec<RoomStateEvent>);
+}
+
+/// A listener for the updates of a room's members, registered with
+/// [`Room::subscribe_to_members_updates`].
+#[matrix_sdk_ffi_macros::export(callback_interface)]
+pub trait RoomMembersUpdatesListener: SyncOutsideWasm + SendOutsideWasm {
+    fn on_update(&self);
 }
 
 /// A listener for receiving call decline events in a room.

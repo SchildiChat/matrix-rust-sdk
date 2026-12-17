@@ -33,7 +33,7 @@
 //!
 //! A running request is never preempted, so a queued request only starts once
 //! the current run for its room ends. Consumers bound their own runs with a
-//! [`BackPaginationRequest::max_batches`] cap or a stop predicate that fires
+//! [`BackPaginationRequest::limit`] or a stop predicate that fires
 //! once they have what they want.
 
 use std::{
@@ -77,7 +77,7 @@ pub(crate) enum Priority {
 /// Each consumer supplies its own (a suitable latest-event candidate is loaded,
 /// a read receipt's target event id shows up, the batch is old enough for the
 /// search backfill). A predicate that never fires leaves the run bounded only
-/// by `max_batches`, the start of the timeline, or cancellation.
+/// by `limit`, the start of the timeline, or cancellation.
 pub(crate) type StopCondition = Box<dyn FnMut(&BackPaginationOutcome) -> ControlFlow<()> + Send>;
 
 /// A request to back-paginate one room, enqueued on the
@@ -91,8 +91,45 @@ pub(crate) struct BackPaginationRequest {
     pub stop: StopCondition,
     /// Number of events to request per pagination.
     pub batch_size: u16,
-    /// Maximum number of paginations for this request (`None` = unbounded).
-    pub max_batches: Option<usize>,
+    /// Maximum number of paginations for this request.
+    pub limit: BackPaginationLimit,
+}
+
+/// A limit on the number of paginations of a [`BackPaginationRequest`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BackPaginationLimit {
+    /// No limit: paginate until the stop condition, the start of the
+    /// timeline, or cancellation.
+    Unbounded,
+    /// Every pagination counts, whether it reloads from the store or hits the
+    /// network.
+    StoreAndNetwork(usize),
+    /// Only paginations that hit the network count.
+    ///
+    /// Used by the search backfill, so that it runs straight through everything
+    /// we have in the store and keeps going until it covers events we don't
+    /// have yet, instead of re-paginating the same stored events on every
+    /// run.
+    NetworkOnly(usize),
+}
+
+impl BackPaginationLimit {
+    /// How much this pagination counts towards the limit.
+    fn count(&self, outcome: &BackPaginationOutcome) -> usize {
+        match self {
+            Self::Unbounded => 0,
+            Self::StoreAndNetwork(_) => 1,
+            Self::NetworkOnly(_) => usize::from(outcome.from_network),
+        }
+    }
+
+    /// Whether `paginations` counted paginations reach the limit.
+    fn is_reached(&self, paginations: usize) -> bool {
+        match self {
+            Self::Unbounded => false,
+            Self::StoreAndNetwork(max) | Self::NetworkOnly(max) => paginations >= *max,
+        }
+    }
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -102,7 +139,7 @@ impl std::fmt::Debug for BackPaginationRequest {
             .field("room_id", &self.room_id)
             .field("priority", &self.priority)
             .field("batch_size", &self.batch_size)
-            .field("max_batches", &self.max_batches)
+            .field("limit", &self.limit)
             .finish_non_exhaustive()
     }
 }
@@ -114,9 +151,9 @@ pub(crate) enum BackPaginationStopReason {
     ReachedTimelineStart,
     /// The request's [`StopCondition`] was met.
     StopConditionMet,
-    /// Hit `max_batches` without satisfying the stop condition or reaching the
+    /// Hit the `limit` without satisfying the stop condition or reaching the
     /// start of the timeline. More work likely remains; safe to retry later.
-    BatchLimitReached,
+    LimitReached,
     /// A pagination returned no events (e.g. a gap with no token to resolve it
     /// yet). Not an error; there's simply nothing to load right now.
     NoDataAvailable,
@@ -146,7 +183,8 @@ pub(crate) struct BackPaginationHandle {
     /// Cancels the request once every handle sharing it is dropped, unless
     /// disarmed by [`BackPaginationHandle::detach`].
     guard: Arc<DropGuard>,
-    // Only read by `join`, which the consumers awaiting a result are landing with.
+    // Only read by `join`, which the consumers awaiting a result are landing
+    // with.
     #[allow(dead_code)]
     completion: Option<oneshot::Receiver<BackPaginationRunResult>>,
 }
@@ -587,7 +625,7 @@ async fn run_request(
         (room.pagination(), subscriber)
     };
 
-    let mut batches = 0usize;
+    let mut paginations = 0usize;
 
     let reason = loop {
         if token.is_cancelled() {
@@ -616,11 +654,9 @@ async fn run_request(
             break BackPaginationStopReason::NoDataAvailable;
         }
 
-        batches += 1;
-        if let Some(max) = request.max_batches
-            && batches >= max
-        {
-            break BackPaginationStopReason::BatchLimitReached;
+        paginations += request.limit.count(&outcome);
+        if request.limit.is_reached(paginations) {
+            break BackPaginationStopReason::LimitReached;
         }
     };
 
@@ -631,26 +667,48 @@ async fn run_request(
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use std::{collections::HashMap, ops::ControlFlow};
+    use std::{
+        collections::HashMap,
+        ops::ControlFlow,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        },
+    };
 
-    use matrix_sdk_base::locks::Mutex;
-    use ruma::room_id;
+    use matrix_sdk_base::{
+        RoomState,
+        event_cache::{
+            Gap,
+            store::{EventCacheStore as _, MemoryStore},
+        },
+        linked_chunk::{ChunkIdentifier, LinkedChunkId, Position, Update},
+        locks::Mutex,
+        store::StoreConfig,
+    };
+    use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
+    use matrix_sdk_test::{TestRoom, async_test, event_factory::EventFactory};
+    use ruma::{EventId, user_id};
 
     use super::{
-        BackPaginationRequest, PendingRequest, Priority, cancellation_for, next_runnable,
-        try_coalesce,
+        BackPaginationLimit, BackPaginationRequest, BackPaginationStopReason, PendingRequest,
+        Priority, cancellation_for, next_runnable, try_coalesce,
+    };
+    use crate::{
+        Client,
+        test_utils::mocks::{MatrixMockServer, RoomMessagesResponseTemplate},
     };
 
     /// Build a queued request for a room, at a priority, with an insertion seq.
-    fn queued(room_id: ruma::OwnedRoomId, priority: Priority, seq: u64) -> PendingRequest {
+    fn queued(room_id: TestRoom, priority: Priority, seq: u64) -> PendingRequest {
         PendingRequest {
             request: BackPaginationRequest {
-                room_id,
+                room_id: room_id.into(),
                 priority,
                 // Scheduling tests never evaluate the stop condition.
                 stop: Box::new(|_| ControlFlow::Continue(())),
                 batch_size: 10,
-                max_batches: None,
+                limit: BackPaginationLimit::Unbounded,
             },
             seq,
             token: tokio_util::sync::CancellationToken::new(),
@@ -663,14 +721,14 @@ mod tests {
     fn test_scheduling_priority_and_fifo() {
         use std::collections::BinaryHeap;
 
-        let (a, b, c, d) = (room_id!("!a:e"), room_id!("!b:e"), room_id!("!c:e"), room_id!("!d:e"));
+        let (a, b, c, d) = (TestRoom::Default, TestRoom::Other, TestRoom::V12, TestRoom::Invited);
 
         let mut pending_requests = BinaryHeap::new();
         // Push out of priority order, with monotonic seqs.
-        pending_requests.push(queued(a.to_owned(), Priority::Low, 0));
-        pending_requests.push(queued(b.to_owned(), Priority::High, 1));
-        pending_requests.push(queued(c.to_owned(), Priority::Normal, 2));
-        pending_requests.push(queued(d.to_owned(), Priority::High, 3));
+        pending_requests.push(queued(a, Priority::Low, 0));
+        pending_requests.push(queued(b, Priority::High, 1));
+        pending_requests.push(queued(c, Priority::Normal, 2));
+        pending_requests.push(queued(d, Priority::High, 3));
 
         let active_requests: HashMap<_, ()> = HashMap::new();
         let picked: Vec<_> = next_runnable(&mut pending_requests, &active_requests, 10)
@@ -679,7 +737,7 @@ mod tests {
             .collect();
 
         // High first (b before d by FIFO), then Normal, then Low.
-        assert_eq!(picked, vec![b.to_owned(), d.to_owned(), c.to_owned(), a.to_owned()]);
+        assert_eq!(picked, [b, d, c, a]);
     }
 
     /// `next_runnable` never returns more than `max_concurrent`.
@@ -688,8 +746,9 @@ mod tests {
         use std::collections::BinaryHeap;
 
         let mut pending_requests = BinaryHeap::new();
-        for (i, room) in [room_id!("!a:e"), room_id!("!b:e"), room_id!("!c:e")].iter().enumerate() {
-            pending_requests.push(queued((*room).to_owned(), Priority::Normal, i as u64));
+        for (i, room) in [TestRoom::Default, TestRoom::Other, TestRoom::V12].into_iter().enumerate()
+        {
+            pending_requests.push(queued(room, Priority::Normal, i as u64));
         }
 
         let active_requests: HashMap<_, ()> = HashMap::new();
@@ -706,15 +765,15 @@ mod tests {
     fn test_scheduling_per_room_single_flight() {
         use std::collections::BinaryHeap;
 
-        let (a, b) = (room_id!("!a:e"), room_id!("!b:e"));
+        let (a, b) = (TestRoom::Default, TestRoom::Other);
 
         // `a` is already running.
-        let active_requests = HashMap::from([(a.to_owned(), ())]);
+        let active_requests = HashMap::from([(a.into(), ())]);
 
         let mut pending_requests = BinaryHeap::new();
-        pending_requests.push(queued(a.to_owned(), Priority::High, 0)); // same room as active
-        pending_requests.push(queued(a.to_owned(), Priority::High, 1)); // and again
-        pending_requests.push(queued(b.to_owned(), Priority::Low, 2)); // a different room
+        pending_requests.push(queued(a, Priority::High, 0)); // same room as active
+        pending_requests.push(queued(a, Priority::High, 1)); // and again
+        pending_requests.push(queued(b, Priority::Low, 2)); // a different room
 
         let picked: Vec<_> = next_runnable(&mut pending_requests, &active_requests, 10)
             .into_iter()
@@ -722,7 +781,7 @@ mod tests {
             .collect();
 
         // Only `b` runs; both `a` requests stay queued (a is busy).
-        assert_eq!(picked, vec![b.to_owned()]);
+        assert_eq!(picked, [b]);
         assert_eq!(pending_requests.len(), 2);
     }
 
@@ -730,8 +789,9 @@ mod tests {
     /// dropping its handle can't cancel a run others are still waiting on.
     #[test]
     fn test_cancellation_is_shared_per_key() {
+        let room_id = TestRoom::Default;
         let cancellations = Mutex::new(HashMap::new());
-        let key = (room_id!("!a:e").to_owned(), Priority::Normal);
+        let key = (room_id.into(), Priority::Normal);
 
         let (first_token, first_guard) = cancellation_for(&cancellations, key.clone());
         let (second_token, second_guard) = cancellation_for(&cancellations, key.clone());
@@ -753,7 +813,7 @@ mod tests {
         assert!(!third_token.is_cancelled());
 
         // A different priority for the same room is a different run.
-        let other = (room_id!("!a:e").to_owned(), Priority::High);
+        let other = (room_id.into(), Priority::High);
         let (other_token, other_guard) = cancellation_for(&cancellations, other);
         drop(other_guard);
         assert!(other_token.is_cancelled());
@@ -765,12 +825,12 @@ mod tests {
     /// priority for the same room opens its own run.
     #[test]
     fn test_coalescing() {
-        let a = room_id!("!a:e");
+        let a = TestRoom::Default;
         let mut waiters = HashMap::new();
 
         let completion = || tokio::sync::oneshot::channel().0;
-        let normal = (a.to_owned(), Priority::Normal);
-        let high = (a.to_owned(), Priority::High);
+        let normal = (a.into(), Priority::Normal);
+        let high = (a.into(), Priority::High);
 
         // First request at (a, Normal): opens a new run.
         assert!(!try_coalesce(&mut waiters, &normal, completion()));
@@ -784,5 +844,144 @@ mod tests {
         assert!(!try_coalesce(&mut waiters, &high, completion()));
         assert_eq!(waiters.len(), 2);
         assert_eq!(waiters[&high].len(), 1);
+    }
+
+    /// A client whose room has a gap, then four items chunks of one event each:
+    /// the last one is loaded with the room, the three others are reloaded from
+    /// the store, one per pagination.
+    ///
+    /// The events are sent by the client's own user, so they're read, and no
+    /// read receipt backfill paginates the room in the background.
+    async fn client_with_stored_chunks(server: &MatrixMockServer) -> Client {
+        let room_id = TestRoom::Default;
+        let f = EventFactory::new().room(room_id).sender(user_id!("@example:localhost"));
+
+        let mut updates = vec![Update::NewGapChunk {
+            previous: None,
+            new: ChunkIdentifier::new(0),
+            next: None,
+            gap: Gap { token: "prev_batch".to_owned() },
+        }];
+        for id in 1..=4 {
+            updates.push(Update::NewItemsChunk {
+                previous: Some(ChunkIdentifier::new(id - 1)),
+                new: ChunkIdentifier::new(id),
+                next: None,
+            });
+            updates.push(Update::PushItems {
+                at: Position::new(ChunkIdentifier::new(id), 0),
+                items: vec![
+                    f.text_msg("stored")
+                        .event_id(EventId::parse(format!("$stored{id}")).unwrap())
+                        .into(),
+                ],
+            });
+        }
+
+        let store = Arc::new(MemoryStore::new());
+        store
+            .handle_linked_chunk_updates(LinkedChunkId::Room(room_id.into()), updates)
+            .await
+            .unwrap();
+
+        let client = server
+            .client_builder()
+            .on_builder(|builder| {
+                builder.with_enable_automatic_back_pagination(true).store_config(
+                    StoreConfig::new(CrossProcessLockConfig::multi_process("hodor"))
+                        .event_cache_store(store),
+                )
+            })
+            .build()
+            .await;
+        client.base_client().get_or_create_room(room_id.into(), RoomState::Joined);
+
+        client
+    }
+
+    /// Back-paginate the room until the limit, or anything else, ends the run.
+    ///
+    /// Returns why the run ended, and how many paginations it ran.
+    async fn run_until_limit(
+        client: &Client,
+        limit: BackPaginationLimit,
+    ) -> (BackPaginationStopReason, usize) {
+        let paginations = Arc::new(AtomicUsize::new(0));
+        let request = BackPaginationRequest {
+            room_id: TestRoom::Default.into(),
+            priority: Priority::Low,
+            stop: Box::new({
+                let paginations = paginations.clone();
+                move |_| {
+                    paginations.fetch_add(1, AtomicOrdering::SeqCst);
+                    ControlFlow::Continue(())
+                }
+            }),
+            batch_size: 30,
+            limit,
+        };
+        let queue = client.event_cache().unwrap().back_pagination_queue().unwrap();
+        let reason = queue.enqueue(request).unwrap().join().await.reason;
+
+        (reason, paginations.load(AtomicOrdering::SeqCst))
+    }
+
+    /// With a `StoreAndNetwork` limit, reloading events from the store counts:
+    /// the limit is reached before the network.
+    #[async_test]
+    async fn test_back_paginating_with_store_and_network_limit_counts_store_reloads() {
+        let server = MatrixMockServer::new().await;
+        let client = client_with_stored_chunks(&server).await;
+
+        server
+            .mock_room_messages()
+            .match_from("prev_batch")
+            .ok(RoomMessagesResponseTemplate::default())
+            .never()
+            .mount()
+            .await;
+
+        // Two of the three stored chunks get reloaded.
+        assert_eq!(
+            run_until_limit(&client, BackPaginationLimit::StoreAndNetwork(2)).await,
+            (BackPaginationStopReason::LimitReached, 2)
+        );
+    }
+
+    /// With a `NetworkOnly` limit, reloading events from the store doesn't
+    /// count: the run goes past all the stored chunks, and only stops after
+    /// as many network paginations as the limit.
+    #[async_test]
+    async fn test_back_paginating_with_network_only_limit_ignores_store_reloads() {
+        let server = MatrixMockServer::new().await;
+        let client = client_with_stored_chunks(&server).await;
+
+        let f = EventFactory::new().room(TestRoom::Default).sender(user_id!("@example:localhost"));
+        for (from, to) in [("prev_batch", "t1"), ("t1", "t2")] {
+            server
+                .mock_room_messages()
+                .match_from(from)
+                .ok(RoomMessagesResponseTemplate::default()
+                    .events(vec![
+                        f.text_msg("remote").event_id(EventId::parse(format!("${from}")).unwrap()),
+                    ])
+                    .end_token(to))
+                .mock_once()
+                .mount()
+                .await;
+        }
+        server
+            .mock_room_messages()
+            .match_from("t2")
+            .ok(RoomMessagesResponseTemplate::default())
+            .never()
+            .mount()
+            .await;
+
+        // The three stored chunks get reloaded, then two network paginations.
+        assert_eq!(
+            run_until_limit(&client, BackPaginationLimit::NetworkOnly(2)).await,
+            (BackPaginationStopReason::LimitReached, 5)
+        );
     }
 }

@@ -152,7 +152,7 @@ mod tests {
     use std::{assert_matches, collections::BTreeMap};
 
     use matrix_sdk_base::deserialized_responses::TimelineEvent;
-    use matrix_sdk_test::{async_test, event_factory::EventFactory};
+    use matrix_sdk_test::{User, async_test, event_factory::EventFactory};
     use ruma::{
         EventId, OwnedEventId, event_id,
         events::{
@@ -162,7 +162,6 @@ mod tests {
             },
         },
         serde::Raw,
-        user_id,
     };
     use serde_json::json;
     use strass::assert_let;
@@ -187,7 +186,7 @@ mod tests {
     #[async_test]
     async fn test_cannot_reply_to_unknown_event() {
         let event_id = event_id!("$1");
-        let own_user_id = user_id!("@me:saucisse.bzh");
+        let own_user_id = User::Default;
 
         let mut cache = TestEventCache::default();
         let f = EventFactory::new();
@@ -201,7 +200,7 @@ mod tests {
         assert_matches!(
             make_reply_event(
                 cache,
-                own_user_id,
+                own_user_id.into(),
                 content,
                 Reply {
                     event_id: event_id!("$2").into(),
@@ -217,7 +216,7 @@ mod tests {
     #[async_test]
     async fn test_cannot_reply_to_invalid_event() {
         let event_id = event_id!("$1");
-        let own_user_id = user_id!("@me:saucisse.bzh");
+        let own_user_id = User::Default;
 
         let mut cache = TestEventCache::default();
 
@@ -245,7 +244,7 @@ mod tests {
         assert_matches!(
             make_reply_event(
                 cache,
-                own_user_id,
+                own_user_id.into(),
                 content,
                 Reply {
                     event_id: event_id.into(),
@@ -261,7 +260,7 @@ mod tests {
     #[async_test]
     async fn test_cannot_reply_to_state_event() {
         let event_id = event_id!("$1");
-        let own_user_id = user_id!("@me:saucisse.bzh");
+        let own_user_id = User::Default;
 
         let mut cache = TestEventCache::default();
         let f = EventFactory::new();
@@ -275,7 +274,7 @@ mod tests {
         assert_matches!(
             make_reply_event(
                 cache,
-                own_user_id,
+                own_user_id.into(),
                 content,
                 Reply {
                     event_id: event_id.into(),
@@ -291,7 +290,7 @@ mod tests {
     #[async_test]
     async fn test_reply_unthreaded() {
         let event_id = event_id!("$1");
-        let own_user_id = user_id!("@me:saucisse.bzh");
+        let own_user_id = User::Default;
 
         let mut cache = TestEventCache::default();
         let f = EventFactory::new();
@@ -304,7 +303,7 @@ mod tests {
 
         let reply_event = make_reply_event(
             cache,
-            own_user_id,
+            own_user_id.into(),
             content,
             Reply {
                 event_id: event_id.into(),
@@ -323,7 +322,7 @@ mod tests {
     #[async_test]
     async fn test_start_thread() {
         let event_id = event_id!("$1");
-        let own_user_id = user_id!("@me:saucisse.bzh");
+        let own_user_id = User::Default;
 
         let mut cache = TestEventCache::default();
         let f = EventFactory::new();
@@ -336,7 +335,7 @@ mod tests {
 
         let reply_event = make_reply_event(
             cache,
-            own_user_id,
+            own_user_id.into(),
             content,
             Reply {
                 event_id: event_id.into(),
@@ -358,7 +357,7 @@ mod tests {
     async fn test_reply_on_thread() {
         let thread_root = event_id!("$1");
         let event_id = event_id!("$2");
-        let own_user_id = user_id!("@me:saucisse.bzh");
+        let own_user_id = User::Default;
 
         let mut cache = TestEventCache::default();
         let f = EventFactory::new();
@@ -379,7 +378,7 @@ mod tests {
 
         let reply_event = make_reply_event(
             cache,
-            own_user_id,
+            own_user_id.into(),
             content,
             Reply {
                 event_id: event_id.into(),
@@ -401,7 +400,7 @@ mod tests {
     async fn test_reply_on_thread_as_reply() {
         let thread_root = event_id!("$1");
         let event_id = event_id!("$2");
-        let own_user_id = user_id!("@me:saucisse.bzh");
+        let own_user_id = User::Default;
 
         let mut cache = TestEventCache::default();
         let f = EventFactory::new();
@@ -422,7 +421,7 @@ mod tests {
 
         let reply_event = make_reply_event(
             cache,
-            own_user_id,
+            own_user_id.into(),
             content,
             Reply {
                 event_id: event_id.into(),
@@ -444,7 +443,7 @@ mod tests {
     async fn test_reply_forwarding_thread() {
         let thread_root = event_id!("$1");
         let event_id = event_id!("$2");
-        let own_user_id = user_id!("@me:saucisse.bzh");
+        let own_user_id = User::Default;
 
         let mut cache = TestEventCache::default();
         let f = EventFactory::new();
@@ -465,7 +464,7 @@ mod tests {
 
         let reply_event = make_reply_event(
             cache,
-            own_user_id,
+            own_user_id.into(),
             content,
             Reply {
                 event_id: event_id.into(),
@@ -487,7 +486,7 @@ mod tests {
     async fn test_reply_forwarding_thread_for_poll_start() {
         let thread_root = event_id!("$thread_root");
         let event_id = event_id!("$thread_reply");
-        let own_user_id = user_id!("@me:saucisse.bzh");
+        let own_user_id = User::Default;
 
         let mut cache = TestEventCache::default();
         let f = EventFactory::new();
@@ -509,7 +508,7 @@ mod tests {
 
         let reply_event = make_reply_event(
             cache,
-            own_user_id,
+            own_user_id.into(),
             content,
             Reply {
                 event_id: event_id.into(),
@@ -530,8 +529,8 @@ mod tests {
     #[async_test]
     async fn test_reply_without_add_mentions() {
         let event_id = event_id!("$1");
-        let other_user_id = user_id!("@you:saucisse.bzh");
-        let own_user_id = user_id!("@me:saucisse.bzh");
+        let other_user_id = User::Alice;
+        let own_user_id = User::Default;
 
         let mut cache = TestEventCache::default();
         let f = EventFactory::new();
@@ -544,7 +543,7 @@ mod tests {
 
         let reply_event = make_reply_event(
             cache,
-            own_user_id,
+            own_user_id.into(),
             content,
             Reply {
                 event_id: event_id.into(),
@@ -561,8 +560,8 @@ mod tests {
     #[async_test]
     async fn test_reply_with_add_mentions() {
         let event_id = event_id!("$1");
-        let other_user_id = user_id!("@you:saucisse.bzh");
-        let own_user_id = user_id!("@me:saucisse.bzh");
+        let other_user_id = User::Alice;
+        let own_user_id = User::Default;
 
         let mut cache = TestEventCache::default();
         let f = EventFactory::new();
@@ -575,7 +574,7 @@ mod tests {
 
         let reply_event = make_reply_event(
             cache,
-            own_user_id,
+            own_user_id.into(),
             content,
             Reply {
                 event_id: event_id.into(),
@@ -587,6 +586,6 @@ mod tests {
         .unwrap();
 
         assert!(reply_event.mentions.is_some());
-        assert!(reply_event.mentions.unwrap().user_ids.contains(user_id!("@you:saucisse.bzh")));
+        assert!(reply_event.mentions.unwrap().user_ids.contains(other_user_id.as_str()));
     }
 }

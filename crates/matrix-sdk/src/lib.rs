@@ -24,6 +24,7 @@ pub mod schildi;
 
 pub use async_trait::async_trait;
 pub use bytes;
+pub use eyeball::{SharedObservable, Subscriber};
 pub use http_client::HttpClient;
 #[cfg(not(target_family = "wasm"))]
 pub use http_client::HttpSettings;

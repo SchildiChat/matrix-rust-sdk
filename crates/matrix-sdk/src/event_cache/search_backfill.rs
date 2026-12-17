@@ -27,7 +27,8 @@ use tracing::{debug, info, trace, warn};
 use super::{
     EventCache,
     back_pagination_queue::{
-        BATCH_SIZE, BackPaginationQueue, BackPaginationRequest, BackPaginationStopReason, Priority,
+        BATCH_SIZE, BackPaginationLimit, BackPaginationQueue, BackPaginationRequest,
+        BackPaginationStopReason, Priority,
     },
     caches::pagination::BackPaginationOutcome,
 };
@@ -43,7 +44,8 @@ const MAX_BACKFILL_WEEKS: u32 = 13;
 /// taken, within a week of the search backfill sweep.
 const ROOM_BATCH: usize = 100;
 
-/// Number of paginations allowed per room, per week, in a search backfill.
+/// Number of network paginations allowed per room, per week, in a search
+/// backfill.
 ///
 /// Bounds how long a single very active room can occupy a concurrency slot: a
 /// room that doesn't reach the week's floor within this many batches is retried
@@ -265,7 +267,7 @@ fn enqueue(
         priority: Priority::Low,
         stop: Box::new(stop_when_older_than(max_age)),
         batch_size: BATCH_SIZE,
-        max_batches: Some(SEARCH_MAX_BATCHES_PER_ROOM),
+        limit: BackPaginationLimit::NetworkOnly(SEARCH_MAX_BATCHES_PER_ROOM),
     })
 }
 
@@ -302,8 +304,10 @@ mod tests {
 
     use assert_matches::assert_matches;
     use eyeball_im::VectorDiff;
-    use matrix_sdk_test::{JoinedRoomBuilder, User, async_test, event_factory::EventFactory};
-    use ruma::{MilliSecondsSinceUnixEpoch, event_id, room_id, time::SystemTime};
+    use matrix_sdk_test::{
+        JoinedRoomBuilder, TestRoom, User, async_test, event_factory::EventFactory,
+    };
+    use ruma::{MilliSecondsSinceUnixEpoch, event_id, time::SystemTime};
     use tokio::task::yield_now;
 
     use super::{SearchBackfillStrategy, WEEK, stop_when_older_than};
@@ -322,13 +326,14 @@ mod tests {
     /// that old.
     #[test]
     fn test_stop_when_older_than() {
-        let f = EventFactory::new().room(room_id!("!omelette:fromage.fr")).sender(User::Bob);
+        let f = EventFactory::new().default_room().sender(User::Bob);
         let outcome = BackPaginationOutcome {
             reached_start: false,
             events: vec![
                 f.text_msg("recent").server_ts(ts_ago(Duration::from_secs(60))).into_event(),
                 f.text_msg("older").server_ts(ts_ago(WEEK)).into_event(),
             ],
+            from_network: false,
         };
 
         // Oldest event is a week old, under the two-week bound → keep going.
@@ -351,12 +356,12 @@ mod tests {
 
         let event_cache = client.event_cache().unwrap();
 
-        let room_id = room_id!("!omelette:fromage.fr");
+        let room_id = TestRoom::Default;
         let f = EventFactory::new().room(room_id).sender(User::Bob);
 
         server.sync_joined_room(&client, room_id).await;
 
-        let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id.into()).await.unwrap();
         let (room_events, mut room_cache_updates) = room_event_cache.subscribe().await.unwrap();
         assert!(room_events.is_empty());
 
@@ -426,7 +431,7 @@ mod tests {
             .build()
             .await;
 
-        let room_id = room_id!("!omelette:fromage.fr");
+        let room_id = TestRoom::Default;
         let f = EventFactory::new().room(room_id).sender(User::Bob);
         server.sync_joined_room(&client, room_id).await;
 
@@ -436,7 +441,10 @@ mod tests {
                 MappedCrossProcessLockState::Clean(store)
                 | MappedCrossProcessLockState::Dirty(store) => store,
             };
-            store.save_event(room_id, f.text_msg(body).event_id(event_id).into()).await.unwrap();
+            store
+                .save_event(room_id.into(), f.text_msg(body).event_id(event_id).into())
+                .await
+                .unwrap();
         };
         let search = async |query: &str| -> usize {
             let results: Vec<_> =
@@ -470,7 +478,7 @@ mod tests {
 
         let event_cache = client.event_cache().unwrap();
 
-        let room_id = room_id!("!omelette:fromage.fr");
+        let room_id = TestRoom::Default;
         let f = EventFactory::new().room(room_id).sender(User::Bob);
 
         // Receive a single event as the first chunk
@@ -504,7 +512,7 @@ mod tests {
 
         // Check the cache only contains a single chunk, so it was properly
         // shrunk
-        let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id.into()).await.unwrap();
         let (room_events, _room_cache_updates) = room_event_cache.subscribe().await.unwrap();
         assert_eq!(room_events.len(), 1, "the backfilled history stayed in memory");
         assert_eq!(room_events[0].event_id().unwrap(), event_id!("$3"));
@@ -523,7 +531,7 @@ mod tests {
 
         let event_cache = client.event_cache().unwrap();
 
-        let room_id = room_id!("!omelette:fromage.fr");
+        let room_id = TestRoom::Default;
         let f = EventFactory::new().room(room_id).sender(User::Bob);
 
         // Back paginating loads a couple more events in a different chunk.
@@ -552,7 +560,7 @@ mod tests {
             .await;
 
         // The user opens the room
-        let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id.into()).await.unwrap();
         let (room_events, _room_cache_updates) = room_event_cache.subscribe().await.unwrap();
         assert_eq!(room_events.len(), 1);
 
