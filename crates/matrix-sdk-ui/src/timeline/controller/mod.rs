@@ -261,6 +261,9 @@ pub(super) struct TimelineSettings {
     /// get a standalone timeline item of their own? Think "show hidden events"
     pub(super) render_aggregations: bool,
 
+    /// SC: Should the read marker be inserted as a virtual timeline item?
+    pub(super) insert_read_marker_item: bool,
+
     /// Should the timeline items be grouped by day or month?
     pub(super) date_divider_mode: DateDividerMode,
 }
@@ -282,6 +285,7 @@ impl Default for TimelineSettings {
             event_filter: Arc::new(default_event_filter),
             add_failed_to_parse: true,
             render_aggregations: false, // SC
+            insert_read_marker_item: true, // SC
             date_divider_mode: DateDividerMode::Daily,
         }
     }
@@ -462,7 +466,7 @@ impl<P: RoomDataProvider> TimelineController<P> {
         };
 
         let focus = Arc::new(focus);
-        let state = TimelineState::new(
+        let mut state = TimelineState::new(
             event_cache.clone(),
             focus.clone(),
             room_data_provider.own_user_id().to_owned(),
@@ -472,6 +476,7 @@ impl<P: RoomDataProvider> TimelineController<P> {
             is_room_encrypted,
             None,
         );
+        state.meta.insert_read_marker_item = settings.insert_read_marker_item; // SC
         let fully_read_event_id = state.meta.fully_read_event_id.clone();
         let state = Arc::new(RwLock::new(state));
 

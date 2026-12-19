@@ -294,7 +294,7 @@ impl Room {
                 // #nofilter.
             }
 
-            TimelineFilter::ScSettings { show_redactions, filter } => { // SC
+            TimelineFilter::ScSettings { show_redactions, filter, insert_read_marker_item } => { // SC
                 // Like upstream EventTypeFilter but with show_redactions check
                 // and also render_aggregation() (view hidden events) enabled if not set
                 if let Some(event_type_filter) = filter {
@@ -313,6 +313,7 @@ impl Room {
                     builder = builder.render_aggregations(true);
                     builder = builder.event_filter(move |_, _| true);
                 }
+                builder = builder.insert_read_marker_item(insert_read_marker_item);
             }
 
             TimelineFilter::OnlyMessage { types } => {

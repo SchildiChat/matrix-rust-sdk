@@ -99,6 +99,7 @@ pub enum TimelineFilter {
     ScSettings {
         show_redactions: bool,
         filter: Option<TimelineEventFilter>,
+        insert_read_marker_item: bool,
     },
     /// Show only `m.room.messages` of the given room message types.
     OnlyMessage {

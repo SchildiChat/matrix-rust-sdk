@@ -157,6 +157,12 @@ impl TimelineBuilder {
         self
     }
 
+    /// SC: Whether to insert virtual read marker items
+    pub fn insert_read_marker_item(mut self, insert: bool) -> Self {
+        self.settings.insert_read_marker_item = insert;
+        self
+    }
+
     /// Create a [`Timeline`] with the options set on this builder.
     #[tracing::instrument(
         skip(self),
